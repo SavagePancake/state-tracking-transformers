@@ -71,6 +71,38 @@ class CausalAttention(nn.Module):
 
 
 # ------------------------------------------------------------------- DeltaNet
+def delta_rule_chunked(q, k, v, beta, chunk=16):
+    """All outputs o_t = S_t q_t of the delta rule S_t = S_{t-1} + beta_t (v_t - S_{t-1} k_t) k_t^T,
+    S_0 = 0, for q, k, v: (B, H, T, d) and beta: (B, H, T).
+
+    Chunked (WY) form of Yang et al. 2024: within a chunk of C steps the C updates are
+    folded into two triangular solves, so the Python loop runs over T/C chunks instead of
+    T steps.  Gives the same outputs as the step-by-step loop, up to rounding."""
+    B, H, T, d = q.shape
+    pad = (-T) % chunk                                     # zero k, v, beta: no effect on S
+    if pad:
+        q, k, v = (F.pad(y, (0, 0, 0, pad)) for y in (q, k, v))
+        beta = F.pad(beta, (0, pad))
+    N, C = (T + pad) // chunk, chunk
+    q, k, v = (y.reshape(B, H, N, C, d) for y in (q, k, v))
+    beta = beta.reshape(B, H, N, C, 1)
+    kb, vb = k * beta, v * beta
+    # (I + strictly-lower(beta_i k_i.k_j)) W = beta k,  same for U with beta v
+    M = torch.eye(C, dtype=q.dtype, device=q.device) + torch.tril(kb @ k.transpose(-1, -2), -1)
+    W = torch.linalg.solve_triangular(M, kb, upper=False, unitriangular=True)
+    U = torch.linalg.solve_triangular(M, vb, upper=False, unitriangular=True)
+    causal = torch.ones(C, C, dtype=torch.bool, device=q.device).tril()
+    S = q.new_zeros(B, H, d, d)                            # (d_k, d_v): the transpose of the text's S
+    out = []
+    for i in range(N):
+        qi, ki = q[:, :, i], k[:, :, i]
+        v_new = U[:, :, i] - W[:, :, i] @ S                # what each step actually writes
+        scores = (qi @ ki.transpose(-1, -2)).masked_fill(~causal, 0)
+        out.append(qi @ S + scores @ v_new)                # reads from earlier chunks + this one
+        S = S + ki.transpose(-1, -2) @ v_new
+    return torch.stack(out, 2).reshape(B, H, N * C, d)[:, :, :T]
+
+
 class DeltaNetMixer(nn.Module):
     """DeltaNet token mixing (Yang et al. 2024), used in place of attention.
 
@@ -113,35 +145,11 @@ class DeltaNetMixer(nn.Module):
         return q, k, v, beta
 
     def forward(self, x, chunk=16):
-        """Chunked form of the delta rule (the WY representation of Yang et al. 2024):
-        within a chunk of C tokens the C updates are folded into two triangular solves,
-        so the Python loop runs over T/C chunks instead of T tokens.  Same outputs as
+        """Chunked form of the delta rule (see delta_rule_chunked); the same outputs as
         forward_recurrent, up to rounding."""
         B, T, _ = x.shape
         q, k, v, beta = self.inputs(x)
-        pad = (-T) % chunk                                 # zero k, v, beta: no effect on S
-        if pad:
-            q, k, v = (F.pad(y, (0, 0, 0, pad)) for y in (q, k, v))
-            beta = F.pad(beta, (0, pad))
-        N, C, d = (T + pad) // chunk, chunk, self.dk
-        q, k, v = (y.reshape(B, self.h, N, C, d) for y in (q, k, v))
-        beta = beta.reshape(B, self.h, N, C, 1)
-        kb, vb = k * beta, v * beta
-        # (I + strictly-lower(beta_i k_i.k_j)) W = beta k,  same for U with beta v
-        M = torch.eye(C, dtype=x.dtype, device=x.device) + torch.tril(kb @ k.transpose(-1, -2), -1)
-        W = torch.linalg.solve_triangular(M, kb, upper=False, unitriangular=True)
-        U = torch.linalg.solve_triangular(M, vb, upper=False, unitriangular=True)
-        causal = torch.ones(C, C, dtype=torch.bool, device=x.device).tril()
-        S = x.new_zeros(B, self.h, d, d)                   # (d_k, d_v): the transpose of the text's S
-        out = []
-        for i in range(N):
-            qi, ki = q[:, :, i], k[:, :, i]
-            v_new = U[:, :, i] - W[:, :, i] @ S            # what each token actually writes
-            scores = (qi @ ki.transpose(-1, -2)).masked_fill(~causal, 0)
-            out.append(qi @ S + scores @ v_new)            # reads from earlier chunks + this one
-            S = S + ki.transpose(-1, -2) @ v_new
-        o = torch.stack(out, 2).reshape(B, self.h, N * C, d)[:, :, :T]
-        o = self.norm(o)                                   # per-head RMSNorm
+        o = self.norm(delta_rule_chunked(q, k, v, beta, chunk))      # per-head RMSNorm
         return self.o(o.transpose(1, 2).reshape(B, T, -1))
 
     def forward_recurrent(self, x):
@@ -158,6 +166,68 @@ class DeltaNetMixer(nn.Module):
             out.append(torch.bmm(S, qt.unsqueeze(-1)).squeeze(-1))          # o = S q
         o = torch.stack(out, 1).view(B, self.h, T, self.dk)
         o = self.norm(o)                                                    # per-head RMSNorm
+        return self.o(o.transpose(1, 2).reshape(B, T, -1))
+
+
+class DeltaProductMixer(DeltaNetMixer):
+    """DeltaProduct token mixing (Siems et al. 2025): n_h delta-rule steps per token,
+        for j = 1..n_h:  S <- S + beta_tj (v_tj - S k_tj) k_tj^T,      then o_t = S q_t,
+    so each token's transition is a product of n_h factors (I - beta_tj k_tj k_tj^T),
+    like our running state.  Each step has its own key, value and beta, made from x_t by
+    projections n_h times wider than DeltaNet's.  Computed as DeltaNet on a sequence
+    n_h times longer, reading the output only after each token's last step."""
+
+    def __init__(self, d, n_heads, n_h=2, conv=4, beta_max=2.0):
+        super().__init__(d, n_heads, conv, beta_max)
+        self.n_h = n_h
+        self.k = nn.Linear(d, n_h * d, bias=False)
+        self.v = nn.Linear(d, n_h * d, bias=False)
+        self.beta = nn.Linear(d, n_h * n_heads)
+        self.conv = nn.ModuleList(nn.Conv1d(c, c, conv, groups=c, padding=conv - 1, bias=False)
+                                  for c in (d, n_h * d, n_h * d))
+
+    def inputs(self, x):
+        """q: (B, H, T, dk); k, v: (B, H, T*n_h, dk), step j of token t at t*n_h + j;
+        beta: (B, H, T*n_h)."""
+        B, T, _ = x.shape
+        H, dk, n = self.h, self.dk, self.n_h
+        q = F.normalize(self._short_conv(self.q(x), 0).view(B, T, H, dk).transpose(1, 2), dim=-1) * dk ** -0.5
+        steps = lambda y: y.view(B, T, n, H, dk).permute(0, 3, 1, 2, 4).reshape(B, H, T * n, dk)
+        k = F.normalize(steps(self._short_conv(self.k(x), 1)), dim=-1)
+        v = steps(self._short_conv(self.v(x), 2))
+        beta = self.beta_max * torch.sigmoid(self.beta(x)).view(B, T, n, H).permute(0, 3, 1, 2).reshape(B, H, T * n)
+        return q, k, v, beta
+
+    def _spread_q(self, q):
+        """Put q_t at step t*n_h + n_h - 1 (after token t's last update), zeros elsewhere."""
+        B, H, T, dk = q.shape
+        qs = q.new_zeros(B, H, T, self.n_h, dk)
+        qs[:, :, :, -1] = q
+        return qs.reshape(B, H, T * self.n_h, dk)
+
+    def forward(self, x, chunk=32):                          # 32 steps = 16 tokens per chunk
+        B, T, _ = x.shape
+        q, k, v, beta = self.inputs(x)
+        o = delta_rule_chunked(self._spread_q(q), k, v, beta, chunk)
+        o = o.view(B, self.h, T, self.n_h, self.dk)[:, :, :, -1]           # after each token's last step
+        o = self.norm(o)
+        return self.o(o.transpose(1, 2).reshape(B, T, -1))
+
+    def forward_recurrent(self, x):
+        """Token by token, n_h steps each, with the matrix formula; used for checking."""
+        B, T, _ = x.shape
+        q, k, v, beta = self.inputs(x)
+        n = self.n_h
+        I = torch.eye(self.dk, dtype=x.dtype, device=x.device)
+        S = x.new_zeros(B, self.h, self.dk, self.dk)                        # (d_v, d_k)
+        out = []
+        for t in range(T):
+            for j in range(n):
+                kt, vt = k[:, :, t * n + j], v[:, :, t * n + j]
+                bt = beta[:, :, t * n + j, None, None]
+                S = S @ (I - bt * kt.unsqueeze(-1) @ kt.unsqueeze(-2)) + bt * vt.unsqueeze(-1) @ kt.unsqueeze(-2)
+            out.append((S @ q[:, :, t].unsqueeze(-1)).squeeze(-1))
+        o = self.norm(torch.stack(out, 2))
         return self.o(o.transpose(1, 2).reshape(B, T, -1))
 
 
@@ -332,12 +402,13 @@ class PointerStack(nn.Module):
 
 # ------------------------------------------------------------------ blocks
 class Block(nn.Module):
-    """kind = 'base' | 'state' | 'stack' | 'rnn' | 'deltanet'
+    """kind = 'base' | 'state' | 'stack' | 'rnn' | 'deltanet' | 'deltaproduct'
 
     'rnn' is the State-Tracking block with attention removed: the same recurrent state,
     but [x_t ; s_t] goes through a linear map instead of attention, so the only way
     information moves between positions is the recurrence (a linear RNN, no attention).
-    'deltanet' is the transformer block with attention replaced by DeltaNetMixer."""
+    'deltanet' / 'deltaproduct' are the transformer block with attention replaced by
+    DeltaNetMixer / DeltaProductMixer."""
 
     def __init__(self, d, n_heads, kind, n_state=16, n_hh=4, d_stack=32, stack_mode="soft"):
         super().__init__()
@@ -355,6 +426,8 @@ class Block(nn.Module):
             self.mix = nn.Linear(d_in, d)                           # replaces attention
         elif kind == "deltanet":
             self.mix = DeltaNetMixer(d, n_heads)                    # replaces attention
+        elif kind == "deltaproduct":
+            self.mix = DeltaProductMixer(d, n_heads)                # replaces attention
         else:
             self.attn = CausalAttention(d_in, d, n_heads)
         self.mlp = MLP(d)
@@ -362,7 +435,7 @@ class Block(nn.Module):
     def forward(self, x, stack_mode=None):
         h = self.ln1(x)
         bias = None
-        if self.kind == "deltanet":
+        if self.kind in ("deltanet", "deltaproduct"):
             x = x + self.mix(h)
             return x + self.mlp(self.ln2(x))
         if self.kind == "rnn":
@@ -439,7 +512,7 @@ class FieldEmbedding(nn.Module):
 
 def build_model(kind, vocab, n_out, d=64, n_layers=2, fields=None, **kw):
     """kind: 'base' (Transformer), 'state' (State-Tracking Transformer), 'stack',
-    'rnn' (the same recurrence without attention), 'deltanet' or 'lstm'.  With `fields` (a task's
+    'rnn' (the same recurrence without attention), 'deltanet', 'deltaproduct' or 'lstm'.  With `fields` (a task's
     table of token parts) the token embedding is a FieldEmbedding."""
     if kind == "lstm":
         model = LSTMModel(vocab, n_out, d=d, n_layers=n_layers)
@@ -456,5 +529,6 @@ ARCHS = {
     "Stack + State Transformer": "stack",
     "Recurrence only (no attention)": "rnn",
     "DeltaNet": "deltanet",
+    "DeltaProduct": "deltaproduct",
     "LSTM": "lstm",
 }

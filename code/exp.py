@@ -6,7 +6,8 @@ python code/exp.py --task notebook --m 16 --embed fields --arch state --seed 0 -
 python code/exp.py --task parity --arch lstm --seed 0 --out results/rnn_baselines
 
 arch: base (Transformer) | state (State-Tracking Transformer) | rnn (recurrence, no
-attention) | deltanet (DeltaNet, beta up to 2) | lstm.  Only positions with a label other
+attention) | deltanet (DeltaNet, beta up to 2) | deltaproduct (DeltaProduct, 2 steps
+per token) | lstm.  Only positions with a label other
 than IGNORE are trained and scored.
 """
 import argparse, json, math, os, sys, time
@@ -66,7 +67,7 @@ def evaluate(model, task, length, n_seq, seed, bs=128, notebook=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", required=True)
-    ap.add_argument("--arch", required=True, choices=["base", "state", "rnn", "deltanet", "lstm"])
+    ap.add_argument("--arch", required=True, choices=["base", "state", "rnn", "deltanet", "deltaproduct", "lstm"])
     ap.add_argument("--m", type=int, default=16)
     ap.add_argument("--V", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)

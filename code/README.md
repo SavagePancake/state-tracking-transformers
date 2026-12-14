@@ -42,7 +42,7 @@ toy_examples.py  (uses affine_scan and PointerStack directly)
 ```
 tasks.py (Notebook) ────────────┐
                                 ├──> exp.py ──> results/notebook_game/*.json
-models.py (+rnn, deltanet, lstm)┘          │    results/rnn_baselines/*.json
+models.py (+rnn, delta*, lstm)──┘          │    results/rnn_baselines/*.json
                                            v
 make_jobs.py ──> jobs.txt ──> run_jobs.py  summarize.py ──> results/*_summary.csv
                  (or grid.slurm)           plot_notebook.py ──> figures/notebook_results.png
@@ -51,9 +51,9 @@ make_jobs.py ──> jobs.txt ──> run_jobs.py  summarize.py ──> results/
 | File | Job |
 |---|---|
 | `tasks.py` | `Notebook(m, V)`: three notebooks of m keys → 8 values, a shuffled setup of their 3m entries, then a stream of (S3 shuffle, key) tokens. Only the stream is labelled; setup labels are `IGNORE` (−100). `Notebook.fields()` gives each token's parts for field embeddings. |
-| `models.py` | `kind="rnn"`: the recurrent state with a linear layer in place of attention. `kind="deltanet"`: `DeltaNetMixer`, the DeltaNet layer (delta rule, β up to 2, short convolution, per-head RMSNorm) in place of attention, computed in chunks of 16 tokens (`forward_recurrent` is the token-by-token version, for checking). `LSTMModel` (2 layers, hidden 88). `FieldEmbedding` (a token = sum of its parts' vectors). `build_model(kind, ...)`. `set_scan("parallel" / "sequential" / "factored")`: three ways to compute the same recurrence; `factored` applies each Householder factor to the state directly and is the fastest on a CPU. |
-| `exp.py` | Train and test one run, for any task and any of the five models (`--arch base/state/deltanet/rnn/lstm`, `--embed token/fields`). Scores only labelled positions; saves accuracy per length, per stream position, and the error split. |
-| `make_jobs.py`, `run_jobs.py`, `grid.slurm` | Write the 72-run job list, and run it on one machine or as a Slurm array. |
+| `models.py` | `kind="rnn"`: the recurrent state with a linear layer in place of attention. `kind="deltanet"`: `DeltaNetMixer`, the DeltaNet layer (delta rule, β up to 2, short convolution, per-head RMSNorm) in place of attention. `kind="deltaproduct"`: `DeltaProductMixer`, the same with 2 delta-rule steps per token, each with its own key, value and β. Both are computed by `delta_rule_chunked`, the chunked form of the delta rule; each class's `forward_recurrent` is the token-by-token version, for checking. `LSTMModel` (2 layers, hidden 88). `FieldEmbedding` (a token = sum of its parts' vectors). `build_model(kind, ...)`. `set_scan("parallel" / "sequential" / "factored")`: three ways to compute the same recurrence; `factored` applies each Householder factor to the state directly and is the fastest on a CPU. |
+| `exp.py` | Train and test one run, for any task and any of the six models (`--arch base/state/deltanet/deltaproduct/rnn/lstm`, `--embed token/fields`). Scores only labelled positions; saves accuracy per length, per stream position, and the error split. |
+| `make_jobs.py`, `run_jobs.py`, `grid.slurm` | Write the 90-run job list, and run it on one machine or as a Slurm array. |
 | `summarize.py`, `plot_notebook.py` | Rebuild the two summary tables and the notebook figure from the run files. |
 
 Shape names used below: `B` batch size, `T` sequence length including the start token,

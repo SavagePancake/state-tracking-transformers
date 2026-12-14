@@ -7,7 +7,7 @@ This project adds a small recurrent **running state** inside every transformer l
 **In short**
 
 - On classic state-tracking tasks (parity, permutations, brackets), the running state fixes the transformer's failures. But a plain LSTM does just as well there, so those tasks don't show that attention is needed.
-- So we built the **notebook game**, where every answer needs both tracking *and* lookup. Only our model solves it: **100%** at m = 4 and 16 keys per notebook, in all 3 seeds. The transformer gets stuck at 45%: it finds the key but loses track of which notebook is on top. **DeltaNet**, a recurrent model with a matrix memory, does exactly the same. The small RNNs can't hold the notebooks in memory.
+- So we built the **notebook game**, where every answer needs both tracking *and* lookup. Only our model solves it: **100%** at m = 4 and 16 keys per notebook, in all 3 seeds. The transformer gets stuck at 45%: it finds the key but loses track of which notebook is on top. **DeltaNet** and **DeltaProduct**, recurrent models with a matrix memory, do exactly the same, even though DeltaProduct tracks S3 perfectly on its own. The small RNNs can't hold the notebooks in memory.
 - At m = 32 keys, 3,000 training steps weren't enough: only 1 of 3 seeds learned the game fully (one more was partway).
 
 ![Accuracy on the notebook game](figures/notebook_results.png)
@@ -90,32 +90,32 @@ Each answer needs two things:
 
 ## 3. Results
 
-Five models of about the same size (90–120k parameters), all with 2 layers and width 64. DeltaNet is the transformer with attention replaced by the delta rule: each head keeps a 16 × 16 memory matrix and overwrites the value stored under a key (β up to 2, so it can flip like our state). Each was trained for 3,000 steps on streams of 32 shuffles, with 3 seeds, then tested on 512 new sequences at longer streams too.
+Six models of about the same size (90–123k parameters), all with 2 layers and width 64. DeltaNet is the transformer with attention replaced by the delta rule: each head keeps a 16 × 16 memory matrix and overwrites the value stored under a key (β up to 2, so it can flip like our state). DeltaProduct does two such updates per token, each with its own key and value, so it can also rotate three items in one step. Each was trained for 3,000 steps on streams of 32 shuffles, with 3 seeds, then tested on 512 new sequences at longer streams too.
 
 **Notebook game**: % of lookups answered correctly, mean of 3 seeds, at the training length → 8× longer:
 
-| m (keys per notebook) | State-Tracking Transformer (ours) | Transformer | DeltaNet | Recurrence only (no attention) | LSTM |
-|---|---|---|---|---|---|
-| 4 | **100 → 89** | 47 → 45 | 46 → 45 | 42 → 34 | 40 → 37 |
-| 16 | **100 → 88** | 47 → 45 | 46 → 45 | 22 → 19 | 20 → 19 |
-| 32 | **72 → 50** (seeds: 46, 100, 68) | 46 → 46 | 39 → 38 | 18 → 17 | 16 → 14 |
+| m (keys per notebook) | State-Tracking Transformer (ours) | Transformer | DeltaNet | DeltaProduct | Recurrence only (no attention) | LSTM |
+|---|---|---|---|---|---|---|
+| 4 | **100 → 89** | 47 → 45 | 46 → 45 | 46 → 45 | 42 → 34 | 40 → 37 |
+| 16 | **100 → 88** | 47 → 45 | 46 → 45 | 46 → 45 | 22 → 19 | 20 → 19 |
+| 32 | **72 → 50** (seeds: 46, 100, 68) | 46 → 46 | 39 → 38 | 28 → 28 | 18 → 17 | 16 → 14 |
 
 How each model fails is as informative as its score:
 
 - **Transformer.** Every one of its errors is the right key's value from the *wrong notebook*. Its lookup is perfect; it just can't track the stack.
-- **DeltaNet.** The same pattern: its memory matrix stores the notebooks perfectly at m = 4 and 16, but it doesn't track the stack. At m = 32 it also starts to lose entries (15% of answers come from no notebook).
+- **DeltaNet and DeltaProduct.** The same pattern: their memory matrices store the notebooks perfectly at m = 4 and 16, but they don't track the stack. At m = 32 they also start to lose entries (15% and 35% of their answers come from no notebook).
 - **RNNs.** At m = 16 and 32, half or more of their answers are values from *no notebook at all*. They can't store the setup.
 - **Ours.** Its errors are all wrong-notebook errors. On long streams it slowly loses track of the stack, but its lookup never fails.
 
 **Earlier tasks**: % correct at length 128 (4× the training length):
 
-| Task | State-Tracking Transformer (ours) | Transformer | DeltaNet | Recurrence only (no attention) | LSTM |
-|---|---|---|---|---|---|
-| Parity | 88.5 | 62.1 | 98.0 | 96.2 | **100.0** |
-| S3 permutations | 98.7 | 21.9 | 44.7 | 99.8 | **100.0** |
-| Dyck brackets | 97.9 | 92.0 | 96.3 | **98.2** | 97.5 |
+| Task | State-Tracking Transformer (ours) | Transformer | DeltaNet | DeltaProduct | Recurrence only (no attention) | LSTM |
+|---|---|---|---|---|---|---|
+| Parity | 88.5 | 62.1 | 98.0 | 99.1 | 96.2 | **100.0** |
+| S3 permutations | 98.7 | 21.9 | 44.7 | 97.5 | 99.8 | **100.0** |
+| Dyck brackets | 97.9 | 92.0 | 96.3 | 96.3 | **98.2** | 97.5 |
 
-These tasks need tracking but no lookup, so recurrence alone is enough. That's why the notebook game exists. DeltaNet's weak S3 score has a simple cause: it applies one factor $I-\beta kk^\top$ per token, which can swap two items, but rotating three items takes two. Our state uses four per token. The notebook game's shuffles are the same six rearrangements, so this also holds DeltaNet back there.
+These tasks need tracking but no lookup, so recurrence alone is enough. That's why the notebook game exists. DeltaNet's weak S3 score has a simple cause: it applies one factor $I-\beta kk^\top$ per token, which can swap two items, but rotating three items takes two. Our state uses four per token, and DeltaProduct, with two, gets S3 right. Yet DeltaProduct still fails the notebook game: being able to track and being able to store aren't enough on their own. The model has to learn to combine them, which ours does.
 
 Full write-up, with per-seed ranges, the error split, the pilot, and limitations: [**`docs/notebook_game_report.md`**](docs/notebook_game_report.md).
 
@@ -132,20 +132,20 @@ Full write-up, with per-seed ranges, the error split, the pilot, and limitations
 │   └── *_src/                      ← LaTeX sources of the two PDFs
 ├── code/
 │   ├── README.md                   ← code guide: every file and function explained
-│   ├── models.py                   ← Transformer, State-Tracking Transformer, (stack), DeltaNet, RNNs
+│   ├── models.py                   ← Transformer, ours, (stack), DeltaNet, DeltaProduct, RNNs
 │   ├── tasks.py                    ← parity, S3, Dyck, and the notebook game
-│   ├── exp.py                      ← train + test one run (all tasks, all five models)
+│   ├── exp.py                      ← train + test one run (all tasks, all six models)
 │   ├── train.py, plot.py, run_all.sh   ← the original 27 runs and their figures
-│   ├── make_jobs.py, run_jobs.py, grid.slurm   ← run the 72-run grid locally or on Slurm
+│   ├── make_jobs.py, run_jobs.py, grid.slurm   ← run the 90-run grid locally or on Slurm
 │   ├── summarize.py, plot_notebook.py          ← tables and figure from the run files
 │   └── toy_examples.py             ← reproduces the explainer's worked examples
 ├── results/
 │   ├── *.json                      ← original runs: 3 tasks × 3 models × 3 seeds
-│   ├── rnn_baselines/              ← recurrence only, LSTM and DeltaNet on parity / S3 / Dyck
-│   ├── notebook_game/              ← the notebook grid: 5 models × m ∈ {4,16,32} × 3 seeds
+│   ├── rnn_baselines/              ← the four recurrent baselines on parity / S3 / Dyck
+│   ├── notebook_game/              ← the notebook grid: 6 models × m ∈ {4,16,32} × 3 seeds
 │   ├── notebook_pilot/             ← pilot, diagnostics and the 10,000-step run
 │   ├── notebook_summary.csv        ← per model, m, length: accuracy and error split
-│   └── earlier_tasks_summary.csv   ← parity / S3 / Dyck for all five models
+│   └── earlier_tasks_summary.csv   ← parity / S3 / Dyck for all six models
 └── figures/                        ← all plots
 ```
 
@@ -163,22 +163,22 @@ python code/toy_examples.py           # the explainer's worked examples, in seco
 # one notebook-game run (our model, m = 16), about 10 minutes on one core
 python code/exp.py --task notebook --m 16 --embed fields --arch state --seed 0 --out results/notebook_game
 
-# the whole 72-run grid
+# the whole 90-run grid
 python code/make_jobs.py                              # writes jobs.txt
 python code/run_jobs.py jobs.txt --workers 4          # on one machine, or:
-mkdir -p logs && sbatch --array=1-72 code/grid.slurm  # as a Slurm array (one CPU per run)
+mkdir -p logs && sbatch --array=1-90 code/grid.slurm  # as a Slurm array (one CPU per run)
 
 python code/summarize.py              # rebuild the two CSV tables
 python code/plot_notebook.py          # rebuild figures/notebook_results.png
 ```
 
-`--arch` takes `state` (ours), `base` (transformer), `deltanet`, `rnn` (recurrence only) or `lstm`.
+`--arch` takes `state` (ours), `base` (transformer), `deltanet`, `deltaproduct`, `rnn` (recurrence only) or `lstm`.
 
 ## 6. Limitations and next steps
 
 - **m = 32 needs longer training.** With 3,000 steps, only 1 of 3 seeds fully escaped the 45% plateau, and a second got partway. A 10,000-step run escaped it too (100% at the training length), but that's one seed, and the other models weren't given the same budget.
-- **Field embeddings.** Each token is embedded as the sum of its parts (notebook + key + value, or shuffle + key). With one vector per whole token, every model learned far more slowly in the pilot. All five models use field embeddings, so the comparison is fair.
+- **Field embeddings.** Each token is embedded as the sum of its parts (notebook + key + value, or shuffle + key). With one vector per whole token, every model learned far more slowly in the pilot. All six models use field embeddings, so the comparison is fair.
 - **Long streams.** At 8× the training length, our model drops to about 88%.
-- **DeltaNet in one form only.** One update factor per token limits it on S3-style shuffles. DeltaProduct, with several factors per token, is the natural next baseline.
+- **DeltaNet and DeltaProduct in one form each.** DeltaProduct used 2 update steps per token and the same 3,000 training steps. More steps per token, or longer training, might let it combine tracking and lookup.
 - **Not yet compared:** a layer-wise hybrid (attention layers alternating with DeltaProduct-style layers), which is the most direct competitor. Also next: the **pointer stack** extension in `code/models.py` (`kind="stack"`), aimed at nested structure.
 - Small models (≈100–120k parameters) and small tasks. Everything here is a proof of concept, not a scaling result.

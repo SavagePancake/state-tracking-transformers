@@ -12,14 +12,14 @@ writes
   results/earlier_tasks_summary.csv  parity, S3 and Dyck, per model and length, mean / min / max
                                      over seeds: the transformer and State-Tracking Transformer
                                      runs in results/*.json plus the recurrent baselines
-                                     (RNN, LSTM, DeltaNet) in results/rnn_baselines/
+                                     (RNN, LSTM, DeltaNet, DeltaProduct) in results/rnn_baselines/
 """
 import glob, json, os
 import pandas as pd
 
 NAMES = {"base": "Transformer", "state": "State-Tracking Transformer",
-         "rnn": "Recurrence only (no attention)", "deltanet": "DeltaNet", "lstm": "LSTM"}
-ORDER = {"state": 0, "base": 1, "deltanet": 2, "rnn": 3, "lstm": 4}
+         "rnn": "Recurrence only (no attention)", "deltanet": "DeltaNet", "deltaproduct": "DeltaProduct", "lstm": "LSTM"}
+ORDER = {"state": 0, "base": 1, "deltanet": 2, "deltaproduct": 3, "rnn": 4, "lstm": 5}
 
 
 def load(folder):
@@ -74,7 +74,7 @@ def earlier_tasks_table(earlier="results", rnn="results/rnn_baselines"):
     t = summarize(df, ["task", "arch", "length"])
     t["n_params"] = t.apply(lambda r: int(df[(df.task == r.task) & (df.arch == r.arch)].n_params.iloc[0]), axis=1)
     t["source"] = t.arch.map({"base": "results/", "state": "results/",
-                              "rnn": "results/rnn_baselines/", "deltanet": "results/rnn_baselines/",
+                              "rnn": "results/rnn_baselines/", "deltanet": "results/rnn_baselines/", "deltaproduct": "results/rnn_baselines/",
                               "lstm": "results/rnn_baselines/"})
     cols = ["task", "model", "arch", "length", "n_seeds", "acc_mean", "acc_min", "acc_max", "n_params", "source"]
     return _sort(t[cols], ["task", "arch", "length"])

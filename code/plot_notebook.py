@@ -1,5 +1,5 @@
 """Draw figures/notebook_results.png: accuracy on the notebook game against stream length,
-one panel per m, for all five models (thick line = mean of 3 seeds, thin lines = each seed).
+one panel per m, for all six models (thick line = mean of 3 seeds, thin lines = each seed).
 
 From the top folder of the repository:
 
@@ -13,11 +13,11 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from summarize import load
 
-ORDER = ["state", "base", "deltanet", "rnn", "lstm"]
+ORDER = ["state", "base", "deltanet", "deltaproduct", "rnn", "lstm"]
 LABEL = {"state": "State-Tracking Transformer (ours)", "base": "Transformer",
-         "deltanet": "DeltaNet", "rnn": "Recurrence, no attention", "lstm": "LSTM"}
-COLOR = {"state": "#1b6ca8", "base": "#a98261", "deltanet": "#7d5ba6", "rnn": "#476a47", "lstm": "#855050"}
-MARK = {"state": "o", "base": "s", "deltanet": "v", "rnn": "^", "lstm": "D"}
+         "deltanet": "DeltaNet", "deltaproduct": "DeltaProduct", "rnn": "Recurrence, no attention", "lstm": "LSTM"}
+COLOR = {"state": "#1b6ca8", "base": "#a98261", "deltanet": "#7d5ba6", "deltaproduct": "#c0508a", "rnn": "#476a47", "lstm": "#855050"}
+MARK = {"state": "o", "base": "s", "deltanet": "v", "deltaproduct": "P", "rnn": "^", "lstm": "D"}
 CHANCE = 1 / 8                    # 8 values per key
 NO_TRACK = 0.453125               # find the key in all 3 notebooks, pick the most common value
 
