@@ -1,5 +1,5 @@
 """Draw figures/notebook_results.png: accuracy on the notebook game against stream length,
-one panel per m, for all four models (thick line = mean of 3 seeds, thin lines = each seed).
+one panel per m, for all five models (thick line = mean of 3 seeds, thin lines = each seed).
 
 From the top folder of the repository:
 
@@ -13,11 +13,11 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from summarize import load
 
-ORDER = ["state", "base", "rnn", "lstm"]
+ORDER = ["state", "base", "deltanet", "rnn", "lstm"]
 LABEL = {"state": "State-Tracking Transformer (ours)", "base": "Transformer",
-         "rnn": "Recurrence, no attention", "lstm": "LSTM"}
-COLOR = {"state": "#1b6ca8", "base": "#a98261", "rnn": "#476a47", "lstm": "#855050"}
-MARK = {"state": "o", "base": "s", "rnn": "^", "lstm": "D"}
+         "deltanet": "DeltaNet", "rnn": "Recurrence, no attention", "lstm": "LSTM"}
+COLOR = {"state": "#1b6ca8", "base": "#a98261", "deltanet": "#7d5ba6", "rnn": "#476a47", "lstm": "#855050"}
+MARK = {"state": "o", "base": "s", "deltanet": "v", "rnn": "^", "lstm": "D"}
 CHANCE = 1 / 8                    # 8 values per key
 NO_TRACK = 0.453125               # find the key in all 3 notebooks, pick the most common value
 
@@ -33,7 +33,7 @@ plt.rcParams.update({
 def main(folder="results/notebook_game", path="figures/notebook_results.png"):
     nb = load(folder)
     ms, Ls = sorted(nb.m.unique()), sorted(nb.length.unique())
-    fig, axes = plt.subplots(1, len(ms), figsize=(7.2, 2.9), sharey=True)
+    fig, axes = plt.subplots(1, len(ms), figsize=(7.2, 3.2), sharey=True)
     for i, (ax, m) in enumerate(zip(axes, ms)):
         d = nb[nb.m == m]
         for arch in ORDER[::-1]:
@@ -65,7 +65,7 @@ def main(folder="results/notebook_game", path="figures/notebook_results.png"):
     labels = [LABEL[a] for a in ORDER] + ["Key found, top unknown (45.3%)", "Chance (12.5%)"]
     fig.legend(handles, labels, loc="upper center", ncol=3, bbox_to_anchor=(0.5, 1.0),
                handlelength=1.8, columnspacing=1.0)
-    fig.tight_layout(rect=(0, 0, 1, 0.86))
+    fig.tight_layout(rect=(0, 0, 1, 0.80))
     fig.savefig(path)
     plt.close(fig)
     print("saved", path)

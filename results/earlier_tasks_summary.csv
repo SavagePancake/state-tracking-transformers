@@ -5,6 +5,9 @@ dyck,State-Tracking Transformer,state,128,3,0.9789,0.9759,0.9838,117516,results/
 dyck,Transformer,base,32,3,0.9989,0.9987,0.999,100420,results/
 dyck,Transformer,base,64,3,0.9809,0.9776,0.9838,100420,results/
 dyck,Transformer,base,128,3,0.92,0.9052,0.9337,100420,results/
+dyck,DeltaNet,deltanet,32,3,0.9991,0.9984,0.9995,102508,results/rnn_baselines/
+dyck,DeltaNet,deltanet,64,3,0.9908,0.9879,0.9929,102508,results/rnn_baselines/
+dyck,DeltaNet,deltanet,128,3,0.9628,0.9596,0.9647,102508,results/rnn_baselines/
 dyck,Recurrence only (no attention),rnn,32,3,0.9998,0.9998,0.9999,88844,results/rnn_baselines/
 dyck,Recurrence only (no attention),rnn,64,3,0.997,0.9966,0.9973,88844,results/rnn_baselines/
 dyck,Recurrence only (no attention),rnn,128,3,0.9821,0.9794,0.9855,88844,results/rnn_baselines/
@@ -17,6 +20,9 @@ parity,State-Tracking Transformer,state,128,3,0.8852,0.7883,1.0,117130,results/
 parity,Transformer,base,32,3,0.9613,0.9365,0.9822,100034,results/
 parity,Transformer,base,64,3,0.7457,0.7222,0.7712,100034,results/
 parity,Transformer,base,128,3,0.6215,0.6126,0.6319,100034,results/
+parity,DeltaNet,deltanet,32,3,1.0,1.0,1.0,102122,results/rnn_baselines/
+parity,DeltaNet,deltanet,64,3,0.9996,0.9992,1.0,102122,results/rnn_baselines/
+parity,DeltaNet,deltanet,128,3,0.98,0.9608,0.9999,102122,results/rnn_baselines/
 parity,Recurrence only (no attention),rnn,32,3,1.0,1.0,1.0,88458,results/rnn_baselines/
 parity,Recurrence only (no attention),rnn,64,3,1.0,1.0,1.0,88458,results/rnn_baselines/
 parity,Recurrence only (no attention),rnn,128,3,0.9622,0.9475,0.975,88458,results/rnn_baselines/
@@ -29,6 +35,9 @@ s3,State-Tracking Transformer,state,128,3,0.9865,0.962,0.999,117646,results/
 s3,Transformer,base,32,3,0.3762,0.3506,0.3934,100550,results/
 s3,Transformer,base,64,3,0.2721,0.2605,0.2785,100550,results/
 s3,Transformer,base,128,3,0.2194,0.215,0.2232,100550,results/
+s3,DeltaNet,deltanet,32,3,0.6778,0.5347,0.8792,102638,results/rnn_baselines/
+s3,DeltaNet,deltanet,64,3,0.5481,0.4355,0.7272,102638,results/rnn_baselines/
+s3,DeltaNet,deltanet,128,3,0.4465,0.3772,0.5598,102638,results/rnn_baselines/
 s3,Recurrence only (no attention),rnn,32,3,1.0,1.0,1.0,88974,results/rnn_baselines/
 s3,Recurrence only (no attention),rnn,64,3,1.0,1.0,1.0,88974,results/rnn_baselines/
 s3,Recurrence only (no attention),rnn,128,3,0.9981,0.9946,1.0,88974,results/rnn_baselines/

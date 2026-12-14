@@ -1,12 +1,13 @@
 """Train one (task, architecture, seed) and write a JSON result.  Extends train.py to the
-notebook game and the two RNN baselines; on parity, s3 and dyck it uses the same
-settings as train.py.
+notebook game and the RNN and DeltaNet baselines; on parity, s3 and dyck it uses the same
+settings as train.py.  From the top folder of the repository:
 
-python exp.py --task notebook --m 16 --arch state --seed 0 --out results_nb/
-python exp.py --task parity --arch lstm --seed 0 --out results_old/
+python code/exp.py --task notebook --m 16 --embed fields --arch state --seed 0 --out results/notebook_game
+python code/exp.py --task parity --arch lstm --seed 0 --out results/rnn_baselines
 
 arch: base (Transformer) | state (State-Tracking Transformer) | rnn (recurrence, no
-attention) | lstm.  Only positions with a label other than IGNORE are trained and scored.
+attention) | deltanet (DeltaNet, beta up to 2) | lstm.  Only positions with a label other
+than IGNORE are trained and scored.
 """
 import argparse, json, math, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # works under python -P / -I too
@@ -65,7 +66,7 @@ def evaluate(model, task, length, n_seq, seed, bs=128, notebook=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", required=True)
-    ap.add_argument("--arch", required=True, choices=["base", "state", "rnn", "lstm"])
+    ap.add_argument("--arch", required=True, choices=["base", "state", "rnn", "deltanet", "lstm"])
     ap.add_argument("--m", type=int, default=16)
     ap.add_argument("--V", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
