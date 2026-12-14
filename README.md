@@ -18,12 +18,12 @@ This project adds a small recurrent **running state** inside every transformer l
 
 ```mermaid
 flowchart TB
-    X["token x<sub>t</sub>"] --> EMB["embedding (no positional encoding)"]
+    X["token xₜ"] --> EMB["embedding (no positional encoding)"]
     subgraph LAYER["one layer (×2)"]
         direction TB
-        LN["LayerNorm"] --> STATE["<b>running state</b><br/>s<sub>t</sub> = A(x<sub>t</sub>) s<sub>t−1</sub> + b(x<sub>t</sub>)"]
+        LN["LayerNorm"] --> STATE["<b>running state</b><br/>sₜ = A(xₜ) sₜ₋₁ + b(xₜ)"]
         STATE -.->|"carried to the next token"| STATE
-        LN --> CAT["concatenate [ x<sub>t</sub> ; s<sub>t</sub> ]"]
+        LN --> CAT["concatenate [ xₜ ; sₜ ]"]
         STATE --> CAT
         CAT --> ATT["masked multi-head attention<br/>Q, K, V all see the state"]
         ATT --> FF["feed-forward (+ residuals)"]
@@ -37,7 +37,9 @@ At each token, the layer updates a small 16-number vector, the **state**, and at
 
 The update is a matrix built from the current token:
 
-$$s_t = A(x_t)\, s_{t-1} + b(x_t), \qquad A(x_t) = \prod_{j=1}^{4}\left(I - \beta_j\, k_j k_j^\top\right),\quad \beta_j \in (0, 2),\ \lVert k_j \rVert = 1$$
+$$s_t = A(x_t)\, s_{t-1} + b(x_t)$$
+
+$$A(x_t) = \prod_{j=1}^{4}\left(I - \beta_j\, k_j k_j^\top\right), \qquad \beta_j \in (0, 2),\quad \lVert k_j \rVert = 1$$
 
 Each factor acts on one direction $k_j$ of the state:
 
