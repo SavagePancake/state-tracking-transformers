@@ -1,0 +1,301 @@
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs,array,tabularx}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{needspace}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage[most]{tcolorbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.misc}
+\usepackage[colorlinks=true,linkcolor=deckblue,urlcolor=deckblue,citecolor=deckblue]{hyperref}
+
+% ---- palette taken from the slide deck
+\definecolor{deckblue}{HTML}{3C78D8}
+\definecolor{deckorange}{HTML}{E69138}
+\definecolor{deckband}{HTML}{C9DAF8}
+\definecolor{deckcard}{HTML}{F4F7FD}
+\definecolor{deckline}{HTML}{A4C2F4}
+\definecolor{deckgray}{HTML}{9E9E9E}
+\definecolor{ink}{HTML}{1A1A1A}
+\definecolor{muted}{HTML}{4D4D4D}
+\definecolor{orangecard}{HTML}{FDF3E7}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\setlist{itemsep=2pt,topsep=2pt}
+\captionsetup{font=small,labelfont=bf,labelsep=period}
+
+\titleformat{\section}{\Large\bfseries\color{ink}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries\color{ink}}{\thesubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{14pt}{4pt}
+\titlespacing*{\subsection}{0pt}{10pt}{2pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\fancyfoot[L]{\small\color{muted}The Notebook Game: project proposal}
+\fancyfoot[R]{\small\color{muted}\thepage}
+
+% ---- boxes
+\newtcolorbox{keybox}[1][]{enhanced,colback=deckcard,colframe=deckline,boxrule=0.6pt,arc=2pt,
+  left=8pt,right=8pt,top=6pt,bottom=6pt,fonttitle=\bfseries\color{ink},coltitle=ink,
+  colbacktitle=deckband,title={#1},before skip=8pt,after skip=8pt}
+\newtcolorbox{toybox}[1][]{enhanced,breakable,colback=white,colframe=deckblue,boxrule=0.8pt,arc=2pt,
+  left=8pt,right=8pt,top=6pt,bottom=6pt,fonttitle=\bfseries,coltitle=white,colbacktitle=deckblue,
+  title={#1},before skip=8pt,after skip=8pt}
+\newtcolorbox{toyboxo}[1][]{enhanced,breakable,colback=white,colframe=deckorange,boxrule=0.8pt,arc=2pt,
+  left=8pt,right=8pt,top=6pt,bottom=6pt,fonttitle=\bfseries,coltitle=white,colbacktitle=deckorange,
+  title={#1},before skip=8pt,after skip=8pt}
+\newtcolorbox{eqbox}{enhanced,colback=deckcard,colframe=deckline,boxrule=0.6pt,arc=2pt,
+  left=6pt,right=6pt,top=2pt,bottom=4pt,before skip=6pt,after skip=6pt}
+
+\newcommand{\vect}[1]{\bm{#1}}
+\newcommand{\tok}[1]{\texttt{#1}}
+\newcommand{\softmax}{\operatorname{softmax}}
+\newcommand{\argmax}{\operatorname{arg\,max}}
+
+\begin{document}
+
+% ======================================================================= title
+\begin{tcolorbox}[enhanced,colback=deckband,colframe=deckband,arc=0pt,left=14pt,right=14pt,top=14pt,bottom=12pt]
+{\fontsize{22}{26}\selectfont\color{ink} Keeping Track and Looking Up}\\[4pt]
+{\large\color{muted} Testing a running state for transformers on the notebook game}\\[4pt]
+{\small\color{muted} Project proposal \textbullet{} CPSC 7770 \textbullet{} December 2026}
+\end{tcolorbox}
+
+\begin{keybox}[Summary]
+We add a small running state to every transformer layer: a 16-number vector, updated at each token by a matrix built from reflections, and attached to the token before attention. In preliminary runs this \emph{State-Tracking Transformer} generalizes to inputs four times longer than its training data on parity, permutation tracking and bracket matching, where a standard transformer does not. Those tasks, however, can be solved by a recurrence alone, so they do not show that attention is needed. We propose the \textbf{notebook game}, a task in which every answer needs both a tracked state and a lookup of facts stored earlier in the input. We will test whether a transformer, a recurrence without attention, a layer-wise hybrid and our model can solve it, and whether attaching the state inside the attention layer matters.
+\end{keybox}
+
+% ======================================================================= 1
+\section{Motivation}
+
+\textbf{Transformers struggle to track state.} A transformer carries no memory from one position to the next: at every position it attends back over the whole input and recomputes its answer with a fixed number of layers. Tasks that require updating a small piece of information at every step, such as the parity of a bit string or the composition of a sequence of permutations, are therefore hard for it, especially on inputs longer than those seen in training. Our preliminary results (Table~\ref{tab:prelim}) show this clearly: trained on length 32, the transformer falls to 62\% on parity at length 128 and never learns the three-element permutation task ($S_3$), while our model stays at 89--99\%.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+& \multicolumn{2}{c}{Transformer} & \multicolumn{2}{c}{State-Tracking Transformer}\\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Task & length 32 & length 128 & length 32 & length 128\\
+\midrule
+Parity (chance 50\%) & 96\% & 62\% & 100\% & 89\%\\
+$S_3$ permutations (chance 17\%) & 38\% & 22\% & 100\% & 99\%\\
+Dyck-3 brackets & 99.9\% & 92\% & 100\% & 98\%\\
+\bottomrule
+\end{tabular}
+\caption{Preliminary results: per-token accuracy, mean of 3 seeds, 2-layer models trained on length 32. One parity seed of the state model reached only 79\% at length 128. The models are not yet size-matched (100k vs 117k parameters).}
+\label{tab:prelim}
+\end{table}
+
+\textbf{But a recurrence alone can solve these tasks.} Linear recurrent networks with the right kind of transition matrix are known to handle state tracking. Grazzi et al.\ \cite{grazzi2025} prove that linear RNNs whose transition matrices have only positive eigenvalues cannot solve parity at arbitrary lengths, and that products of generalized Householder matrices with eigenvalues in $[-1,1]$ can recognize any regular language. DeltaProduct \cite{siems2025}, whose transition our model borrows, shows that two Householder factors per token learn $S_3$ in a single layer. In the Olmo Hybrid study \cite{merrill2026}, a pure Gated DeltaNet with negative eigenvalues stays near-perfect on a code-like state-tracking task at every length tested. Our reviewers therefore asked whether the transformer part of our model is needed at all. On parity, $S_3$ and Dyck-3 it probably is not.
+
+\textbf{Attention is needed for recall.} Where fixed-size recurrent states fall short is recalling many arbitrary facts from earlier in the input. Arora et al.\ \cite{arora2024} define multi-query associative recall (MQAR) and argue that two-layer gated-convolution models need a model dimension that grows at least linearly with sequence length to solve it, while attention solves it with a roughly constant dimension. In the Olmo Hybrid study \cite{merrill2026}, the pure recurrent model's recall accuracy fell to 68\% at 128 items while the transformer stayed near-perfect. The same study defines a \emph{state-based recall} task that needs both abilities, and finds that the transformer and the pure recurrent model both degrade on it at large sizes while a hybrid of the two stays essentially perfect.
+
+\textbf{Our proposal.} A fair test of our model is a task that neither part can solve alone. We design one that fits our setting, the notebook game (Section~\ref{sec:game}), and use it to ask two questions:
+\begin{enumerate}[leftmargin=18pt]
+\item Does the task really require both a running state and attention?
+\item Does it matter that our model attaches the state \emph{inside} each attention layer, rather than placing recurrent layers and attention layers separately, as existing hybrids do?
+\end{enumerate}
+
+% ======================================================================= 2
+\section{The model}
+
+Each layer keeps its own running state $\vect{s}_t\in\mathbb{R}^{16}$. With $\vect{x}_t$ the (layer-normalized) token vector entering the layer:
+\begin{eqbox}
+\begin{align*}
+\vect{s}_t &= A(\vect{x}_t)\,\vect{s}_{t-1} + \vect{b}(\vect{x}_t), \qquad \vect{s}_0 = \vect{0}
+  && \text{(update the state)}\\
+A(\vect{x}_t) &= \prod_{j=1}^{4}\big(I - \beta_j\,\vect{k}_j\vect{k}_j^{\top}\big),\quad
+\vect{k}_j = \frac{W_j\vect{x}_t}{\lVert W_j\vect{x}_t\rVert},\quad
+\beta_j = 2\,\sigma(\vect{w}_j^{\top}\vect{x}_t)\in(0,2)
+  && \text{(four reflections)}\\
+\vect{b}(\vect{x}_t) &= W_b\,\vect{x}_t
+  && \text{(write new information)}\\
+\vect{z}_t &= [\,\vect{x}_t \,;\, \mathrm{RMSNorm}(\vect{s}_t)\,], \qquad
+\vect{q}_t,\vect{k}_t,\vect{v}_t = W_{Q,K,V}\,\vect{z}_t
+  && \text{(attention on token and state)}
+\end{align*}
+\end{eqbox}
+Along each direction $\vect{k}_j$, a factor keeps the state ($\beta_j\approx 0$), erases it ($\beta_j=1$) or reflects it ($\beta_j\approx 2$). Reflections can flip a sign, which parity needs, and swap two coordinates, which permutations need. No factor increases the length of the state, so the recurrence stays stable at any length. Because the update is linear in $\vect{s}$, two consecutive steps compose into one step of the same form, $(A_2,\vect{b}_2)\circ(A_1,\vect{b}_1)=(A_2A_1,\,A_2\vect{b}_1+\vect{b}_2)$, so all states are computed with a parallel prefix scan in $\lceil\log_2 T\rceil$ rounds. Attention, the residual connections and the feed-forward block are unchanged. We use 2 layers, width 64, 4 heads and no positional encoding (Figure~\ref{fig:arch}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  tokbox/.style={draw=deckgray,fill=gray!8,rounded corners=2pt,minimum width=12mm,minimum height=6mm},
+  stbox/.style={draw=deckblue,fill=deckblue!10,rounded corners=2pt,minimum width=12mm,minimum height=6mm},
+  cat/.style={circle,draw=muted,fill=white,inner sep=1pt,minimum size=6mm},
+  arr/.style={-{Stealth[length=2mm]},draw=muted},
+  sarr/.style={-{Stealth[length=2mm]},draw=deckblue,thick}]
+\foreach \i/\x in {1/0,2/3,3/6} {
+  \node[tokbox] (x\i) at (\x,2.4) {$\vect{x}_{\i}$};
+  \node[stbox]  (s\i) at (\x,1.2) {$\vect{s}_{\i}$};
+  \node[cat]    (c\i) at (\x,0)   {$;$};
+  \draw[arr] (x\i) -- (s\i);
+  \draw[arr] (s\i) -- (c\i);
+  \draw[arr] (x\i.west) -- ++(-0.45,0) |- (c\i.west);
+  \node[right=0pt of c\i, font=\scriptsize, text=muted] {$\vect{z}_{\i}$};
+}
+\draw[sarr] (s1) -- node[above,font=\scriptsize,text=deckblue]{$A(\vect{x}_2)$} (s2);
+\draw[sarr] (s2) -- node[above,font=\scriptsize,text=deckblue]{$A(\vect{x}_3)$} (s3);
+\node[draw=deckline,fill=deckband,rounded corners=2pt,minimum width=78mm,minimum height=7mm] (att) at (3,-1.3) {standard causal self-attention on $\vect{z}_1,\vect{z}_2,\vect{z}_3$};
+\foreach \i in {1,2,3} { \draw[arr] (c\i) -- (c\i |- att.north); \draw[arr] (c\i |- att.south) -- ++(0,-0.5) node[below] {$\vect{y}_{\i}$}; }
+\end{tikzpicture}
+\caption{One layer of the State-Tracking Transformer. A linear recurrence runs alongside the tokens (blue); each token is concatenated with its state ($;$) and ordinary causal attention runs on the result.}
+\label{fig:arch}
+\end{figure}
+
+% ======================================================================= 3
+\section{The notebook game}\label{sec:game}
+
+\subsection{Rules}
+
+There are three notebooks, A, B and C, stacked with A on top. Each notebook maps every key to a value. The input has two parts:
+\begin{enumerate}[leftmargin=18pt]
+\item \textbf{Setup.} All entries of all three notebooks, one token per entry (for example \tok{B:x=3}), in random order.
+\item \textbf{Stream.} Each token does two things: it shuffles the stack (or leaves it as it is) and asks for one key.
+\end{enumerate}
+After each stream token, the correct output is the value of the requested key in the notebook that is now on top. Table~\ref{tab:example} shows a small example with two keys per notebook.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\multicolumn{4}{@{}l}{\textbf{Setup:} \quad A: $x=1$, $y=2$ \qquad B: $x=3$, $y=4$ \qquad C: $x=5$, $y=6$ \qquad (stack: A, B, C)}\\
+\midrule
+Stream token & Stack after the shuffle (top first) & Question & Correct output\\
+\midrule
+swap top two, ask $x$ & B, A, C & B's $x$ & 3\\
+no change, ask $y$ & B, A, C & B's $y$ & 4\\
+swap first and third, ask $x$ & C, A, B & C's $x$ & 5\\
+swap top two, ask $y$ & A, C, B & A's $y$ & 2\\
+\bottomrule
+\end{tabular}
+\caption{A small example. In the real task each notebook has $m$ keys (up to 64) with random values, and the stream is 32 to 256 tokens long.}
+\label{tab:example}
+\end{table}
+
+\subsection{Formal definition}
+
+Fix $m$ keys and $V$ values. For each sequence, draw three fresh notebooks $N_1,N_2,N_3:\{1,\dots,m\}\to\{1,\dots,V\}$ with values independent and uniform, so that nothing can be memorized in the weights. The setup lists the $3m$ entry tokens $(j,\,\kappa,\,N_j(\kappa))$ in a random order. The stack starts as $\pi_0=\mathrm{id}$. Stream token $t=1,\dots,L$ is a pair $(\sigma_t,\kappa_t)$, with $\sigma_t$ drawn uniformly from the six permutations of $S_3$ (as in our existing $S_3$ task) and $\kappa_t$ uniform over the keys. The stack evolves as $\pi_t=\sigma_t\circ\pi_{t-1}$, and the label is
+\[
+y_t = N_{\pi_t(1)}(\kappa_t),
+\]
+the value of key $\kappa_t$ in the notebook on top. The loss is computed on stream positions only, and chance accuracy is $1/V$. With $V=8$ and $m=16$ the vocabulary has $3mV + 6m = 480$ tokens, plus a start token. Every fact is looked up by the identity of a token rather than its position, so the task suits our models, which use no positional encoding. This is the main difference from the state-based recall task of \cite{merrill2026}, which reads a bit at a pointer position.
+
+\subsection{Why it needs both abilities}
+
+Every output requires two things: knowing which notebook is on top, which is state tracking over $S_3$, and knowing that notebook's value for the requested key, which is recall of facts stated at the start. The setup comes before any question, so a model cannot know in advance which facts it will need. Table~\ref{tab:needs} lists what each model must do.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Model & What it must do & Expected weakness\\
+\midrule
+Transformer & Compose up to $L$ shuffles to know which notebook is on top & Fails as $L$ grows past the training length, as on $S_3$\\
+Recurrence only (no attention) & Store all $3m$ random facts in a 16-number state before any question & Fails as $m$ grows\\
+State-Tracking Transformer & Track the stack in the state; attention looks up the entry token matching (top notebook, key) & Should succeed on both axes\\
+\bottomrule
+\end{tabularx}
+\caption{What each model must do to play the notebook game. The third row is our hypothesis, not a result.}
+\label{tab:needs}
+\end{table}
+
+In our model, the lookup needs the state \emph{inside} the attention query: the query is computed from $[\vect{x}_t;\vect{s}_t]$, where $\vect{x}_t$ supplies the key and $\vect{s}_t$ identifies the notebook on top. This is the mechanism our architecture adds, so the game tests it directly.
+
+\subsection{Difficulty settings}
+
+The game has two independent knobs. The number of keys per notebook, $m\in\{4,8,16,32,64\}$, sets the recall load. The stream length $L$ sets the tracking load: we train on $L=32$ and test on $L\in\{32,64,128,256\}$, as in our preliminary experiments. Each model is trained separately for each $m$, and results are reported as an accuracy grid over $(m,L)$. The prediction is that each baseline fails along its own axis while our model does not.
+
+% ======================================================================= 4
+\section{Experiments}
+
+\subsection{Models}
+
+\begin{itemize}[leftmargin=18pt]
+\item \textbf{Transformer}: the baseline from our preliminary runs.
+\item \textbf{Recurrence only}: the same running state with an MLP read-out and no attention. This answers our reviewers' question directly.
+\item \textbf{Layer-wise hybrid}: recurrent layers and attention layers alternating, with the recurrent output added to the residual stream, in the style of current hybrid models \cite{merrill2026}.
+\item \textbf{State-Tracking Transformer}: our model.
+\item \textbf{PaTH attention} \cite{yang2025}, if time allows: a recent model that puts the same kind of reflections inside the attention scores instead of keeping a state.
+\end{itemize}
+All models use 2 layers and are matched in parameter count by adjusting the width, which closes the size gap in our preliminary runs. We run 3 seeds per configuration.
+
+\subsection{Measurements}
+
+The main metric is per-token accuracy on stream positions over the $(m,L)$ grid. We also split every error into a \emph{tracking error}, where the model outputs the requested key's value from a notebook that is not on top, and a \emph{lookup error}, where the output matches no notebook. We count this only for keys whose three values are distinct. This split shows which ability failed. Finally, we rerun parity, $S_3$ and Dyck-3 with the recurrence-only model; we expect it to match our model there, which confirms the reviewers' point and shows why the new task is needed.
+
+\subsection{Ablations}
+
+\begin{itemize}[leftmargin=18pt]
+\item \textbf{One-block test.} With a single block, our model can answer every question, because the state is ready before attention in the same layer. We compare it with one-block models that run attention \emph{before} the recurrence, and that add the state to the input instead of concatenating it. This isolates the claim that coupling inside the layer matters.
+\item \textbf{Number of reflections.} DeltaProduct \cite{siems2025} reports that one factor per token needs three layers for $S_3$ where two factors need one. We compare 1, 2 and 4 factors.
+\item \textbf{Delayed attention training.} In Transformer--RNN hybrids, attention can learn shortcuts that hurt length generalization; delaying the training of attention restored over 90\% accuracy at three times the training length \cite{phan2025}. If our model shows the same problem, we will apply this fix.
+\end{itemize}
+
+% ======================================================================= 5
+\section{Hypotheses}
+
+\begin{enumerate}[leftmargin=22pt,label=\textbf{H\arabic*.}]
+\item The transformer's accuracy falls as $L$ grows past the training length, at every $m$.
+\item The recurrence-only model's accuracy falls as $m$ grows, at every $L$; its errors are mostly lookup errors.
+\item Our model stays well above both baselines across the grid.
+\item With one block, our model outperforms the attention-first and additive variants.
+\end{enumerate}
+If H3 fails while the layer-wise hybrid succeeds, attaching the state inside attention is not the important part, and we will report that. If H1 or H2 fails, the game does not separate the two abilities at these sizes, and we will widen the ranges of $m$ and $L$.
+
+% ======================================================================= 6
+\section{Risks and mitigations}
+
+\begin{itemize}[leftmargin=18pt]
+\item \textbf{The lookup may be hard to learn.} Matching a query built from the key and the state against entry tokens is a new skill. We will start with small $m$ and $V$ and increase them as a curriculum.
+\item \textbf{Attention shortcuts.} Attention might partly solve the shuffles at the training length and stop the state from learning to track them. Delayed attention training \cite{phan2025} is the planned fix.
+\item \textbf{Small $m$ is easy for a recurrence.} At $m=4$ a 16-number state may hold all twelve facts. This is expected; the result that matters is how accuracy changes with $m$.
+\item \textbf{Compute.} Our preliminary state-model runs took 6--8 minutes each on a CPU. The game's inputs are longer ($3m+L$ tokens), so we will run $m\le 16$ first and add larger $m$ as time allows.
+\end{itemize}
+
+% ======================================================================= 7
+\section{Timeline}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+Week & Work\\
+\midrule
+1 & Implement the notebook game, the recurrence-only model and the layer-wise hybrid; match parameter counts; check the data generator by hand on small cases\\
+2 & Pilot runs at $m\in\{4,16\}$; tune training; rerun parity, $S_3$ and Dyck-3 with the recurrence-only model\\
+3 & Full $(m,L)$ grid with 3 seeds; error split; one-block and reflection-count ablations\\
+4 & Delayed-attention experiment if needed; figures; final report and presentation\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ======================================================================= 8
+\section{Beyond this project}
+
+Brackets nested inside brackets need memory that grows with nesting depth, which a fixed-size state cannot provide. A natural next step is a differentiable stack whose top is read back into attention, building on pointer-based stack attention \cite{li2024}. A notebook game with nested notebooks would test it in the same way.
+
+\begin{thebibliography}{9}\small
+\bibitem{arora2024} S.~Arora, S.~Eyuboglu, A.~Timalsina, I.~Johnson, M.~Poli, J.~Zou, A.~Rudra, C.~R\'e. Zoology: measuring and improving recall in efficient language models. \emph{ICLR}, 2024. \href{https://doi.org/10.48550/arXiv.2312.04927}{doi:10.48550/arXiv.2312.04927}
+\bibitem{grazzi2025} R.~Grazzi, J.~Siems, J.~K.~H.~Franke, A.~Zela, F.~Hutter, M.~Pontil. Unlocking state-tracking in linear RNNs through negative eigenvalues. \emph{ICLR}, 2025. \href{https://doi.org/10.48550/arXiv.2411.12537}{doi:10.48550/arXiv.2411.12537}
+\bibitem{li2024} J.~Li et al. A transformer with stack attention. \emph{Findings of NAACL}, 2024. \href{https://doi.org/10.18653/v1/2024.findings-naacl.269}{doi:10.18653/v1/2024.findings-naacl.269}
+\bibitem{merrill2026} W.~Merrill et al. Olmo Hybrid: from theory to practice and back. arXiv, 2026. \href{https://doi.org/10.48550/arXiv.2604.03444}{doi:10.48550/arXiv.2604.03444}
+\bibitem{phan2025} B.~Phan, R.~Ebrahimi, S.~Haresh, R.~Memisevic. Delayed attention training improves length generalization in Transformer--RNN hybrids. arXiv, 2025. \href{https://doi.org/10.48550/arXiv.2510.00258}{doi:10.48550/arXiv.2510.00258}
+\bibitem{siems2025} J.~Siems, T.~Carstensen, A.~Zela, F.~Hutter, M.~Pontil, R.~Grazzi. DeltaProduct: improving state-tracking in linear RNNs via Householder products. arXiv, 2025. \href{https://doi.org/10.48550/arXiv.2502.10297}{doi:10.48550/arXiv.2502.10297}
+\bibitem{yang2025} S.~Yang, Y.~Shen, K.~Wen, S.~Tan, M.~Mishra, L.~Ren, R.~Panda, Y.~Kim. PaTH attention: position encoding via accumulating Householder transformations. arXiv, 2025. \href{https://doi.org/10.48550/arXiv.2505.16381}{doi:10.48550/arXiv.2505.16381}
+\end{thebibliography}
+
+\end{document}

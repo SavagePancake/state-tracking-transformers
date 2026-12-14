@@ -1,0 +1,362 @@
+"""Three small causal sequence models for state-tracking experiments.
+
+  * Transformer          - standard pre-LN causal transformer (baseline).
+  * StateTransformer     - Architecture 1: a linear recurrent state
+                           s_t = A(x_t) s_{t-1} + b(x_t) is computed in every layer and
+                           concatenated to the token before the Q/K/V projections:
+                           z_t = [x_t ; s_t],  q,k,v = W_{Q,K,V} z_t.
+  * StackStateTransformer- Architecture 2: Architecture 1 plus a pointer stack.
+                           A controller picks push / pop / no-op from [x_t ; s_t ; r_{t-1}],
+                           a pointer p_t walks a linked list P[.] over earlier tokens,
+                           r_t = u_{p_t} is read from the top of the stack and
+                           z_t = [x_t ; s_t ; r_t].  Attention scores get a bonus
+                           lambda_t * m_ti for tokens i that are currently on the stack.
+
+No positional encodings are used in any model (NoPE): the causal mask is the only
+source of order information, so all three models are compared on equal footing and
+nothing about the input format changes at longer test lengths.
+"""
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# --------------------------------------------------------------------------- utils
+class RMSNorm(nn.Module):
+    def __init__(self, d, eps=1e-6):
+        super().__init__()
+        self.w = nn.Parameter(torch.ones(d))
+        self.eps = eps
+
+    def forward(self, x):
+        return self.w * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+
+
+class MLP(nn.Module):
+    def __init__(self, d, mult=4):
+        super().__init__()
+        self.fc1 = nn.Linear(d, mult * d)
+        self.fc2 = nn.Linear(mult * d, d)
+
+    def forward(self, x):
+        return self.fc2(F.gelu(self.fc1(x)))
+
+
+class CausalAttention(nn.Module):
+    """Softmax attention whose Q/K/V come from z (dim d_in) and whose output has dim d.
+    An optional additive score bias (B, H, T, T) implements the stack-aware scores."""
+
+    def __init__(self, d_in, d, n_heads):
+        super().__init__()
+        assert d % n_heads == 0
+        self.h, self.dk = n_heads, d // n_heads
+        self.q = nn.Linear(d_in, d, bias=False)
+        self.k = nn.Linear(d_in, d, bias=False)
+        self.v = nn.Linear(d_in, d, bias=False)
+        self.o = nn.Linear(d, d)
+
+    def forward(self, z, bias=None):
+        B, T, _ = z.shape
+        q = self.q(z).view(B, T, self.h, self.dk).transpose(1, 2)
+        k = self.k(z).view(B, T, self.h, self.dk).transpose(1, 2)
+        v = self.v(z).view(B, T, self.h, self.dk).transpose(1, 2)
+        scores = q @ k.transpose(-1, -2) / math.sqrt(self.dk)          # e_ti = q_t.k_i / sqrt(d_k)
+        if bias is not None:
+            scores = scores + bias                                        # + lambda_t * m_ti
+        causal = torch.ones(T, T, dtype=torch.bool, device=z.device).tril()
+        scores = scores.masked_fill(~causal, float("-inf"))
+        y = scores.softmax(-1) @ v
+        return self.o(y.transpose(1, 2).reshape(B, T, -1))
+
+
+# ------------------------------------------------------------- recurrent state
+def affine_scan(A, b):
+    """Parallel (Hillis-Steele) prefix scan of s_t = A_t s_{t-1} + b_t with s_{-1} = 0.
+
+    The pair (A_t, b_t) is an affine map; composing two maps is associative:
+        (A2, b2) o (A1, b1) = (A2 A1, A2 b1 + b2)
+    so all T states come out of log2(T) batched matrix products instead of a
+    T-step Python loop.  A: (B, T, n, n), b: (B, T, n)  ->  s: (B, T, n)."""
+    T = A.shape[1]
+    d = 1
+    while d < T:
+        A_cur, b_cur = A[:, d:], b[:, d:]
+        A_prev, b_prev = A[:, :-d], b[:, :-d]
+        new_A = A_cur @ A_prev
+        new_b = (A_cur @ b_prev.unsqueeze(-1)).squeeze(-1) + b_cur
+        A = torch.cat([A[:, :d], new_A], 1)
+        b = torch.cat([b[:, :d], new_b], 1)
+        d *= 2
+    return b
+
+
+def affine_scan_sequential(A, b):
+    """The same s_t = A_t s_{t-1} + b_t, computed one step at a time (T matrix-vector
+    products).  Gives the same states as affine_scan up to rounding; on a CPU with few
+    cores it is faster, because it avoids the log2(T) rounds of n x n matrix products."""
+    s = torch.zeros_like(b[:, 0])
+    out = []
+    for t in range(A.shape[1]):
+        s = torch.einsum("bij,bj->bi", A[:, t], s) + b[:, t]
+        out.append(s)
+    return torch.stack(out, 1)
+
+
+def affine_scan_factored(A, b):
+    """Marker for RecurrentState.factored, which never forms A."""
+    raise RuntimeError("used only as a marker")
+
+
+SCAN = {"fn": affine_scan}
+INIT = {"beta_bias": None}   # None: PyTorch's default init of the beta layer, as in the original runs
+
+
+def set_scan(mode):
+    """'parallel' (the prefix scan, as in the original runs), 'sequential' (forms A, then
+    T matrix-vector steps) or 'factored' (T steps, Householder factors applied directly).
+    All three compute the same states up to rounding."""
+    SCAN["fn"] = {"parallel": affine_scan, "sequential": affine_scan_sequential,
+                  "factored": affine_scan_factored}[mode]
+
+
+class RecurrentState(nn.Module):
+    """s_t = A(x_t) s_{t-1} + b(x_t).
+
+    A(x_t) is a product of n_hh generalised Householder matrices
+        A_t = prod_j (I - beta_j k_j k_j^T),   ||k_j|| = 1,  beta_j in (0, 2)
+    (the DeltaProduct parameterisation).  Each factor has eigenvalues in (-1, 1], so the
+    recurrence can never blow up, yet with beta -> 2 a factor is a reflection, which is
+    exactly what is needed to flip a sign (parity) or swap two coordinates (a
+    transposition, the building block of every permutation)."""
+
+    def __init__(self, d, n_state=16, n_hh=4):
+        super().__init__()
+        self.n, self.hh = n_state, n_hh
+        self.k = nn.Linear(d, n_hh * n_state)
+        self.beta = nn.Linear(d, n_hh)
+        self.b = nn.Linear(d, n_state)
+        self.norm = RMSNorm(n_state)
+        if INIT["beta_bias"] is not None:
+            # start every factor near "keep" (beta = 2 sigmoid(bias) small), so the state
+            # passes long stretches of tokens unchanged at the start of training
+            nn.init.constant_(self.beta.bias, INIT["beta_bias"])
+
+    def transition(self, x):
+        B, T, _ = x.shape
+        k = F.normalize(self.k(x).view(B, T, self.hh, self.n), dim=-1)
+        beta = 2 * torch.sigmoid(self.beta(x))
+        eye = torch.eye(self.n, device=x.device, dtype=x.dtype)
+        A = eye.expand(B, T, self.n, self.n)
+        for j in range(self.hh):
+            kj = k[:, :, j]
+            H = eye - beta[:, :, j, None, None] * kj.unsqueeze(-1) * kj.unsqueeze(-2)
+            A = H @ A
+        return A
+
+    def forward(self, x):
+        if SCAN["fn"] is affine_scan_factored:
+            return self.norm(self.factored(x))
+        s = SCAN["fn"](self.transition(x), self.b(x))
+        return self.norm(s)
+
+    def factored(self, x):
+        """Same recurrence, one step at a time, applying each Householder factor to the
+        state directly (H s = s - beta k (k.s)) instead of forming the n x n matrix A_t.
+        O(T n_hh n) work instead of O(T log T n^3); the fastest form on a CPU."""
+        B, T, _ = x.shape
+        k = F.normalize(self.k(x).view(B, T, self.hh, self.n), dim=-1)
+        beta = 2 * torch.sigmoid(self.beta(x))
+        bb = self.b(x)
+        s = torch.zeros(B, self.n, dtype=x.dtype, device=x.device)
+        ks = k.permute(1, 2, 0, 3).unbind(0)               # T x (hh, B, n)
+        betas = beta.permute(1, 2, 0).unsqueeze(-1).unbind(0)   # T x (hh, B, 1)
+        out = []
+        for kt, bt, ct in zip(ks, betas, bb.unbind(1)):
+            for kj, bj in zip(kt.unbind(0), bt.unbind(0)):  # A_t = H_hh ... H_1: H_1 first
+                s = torch.addcmul(s, kj, bj * (kj * s).sum(-1, keepdim=True), value=-1)
+            s = s + ct
+            out.append(s)
+        return torch.stack(out, 1)
+
+
+# --------------------------------------------------------------- pointer stack
+class PointerStack(nn.Module):
+    """The stack controller of Architecture 2 (steps 2-4 and 7 of the proposal).
+
+    a_t  = softmax(W_a [x_t ; s_t ; r_{t-1}] + b_a)        (push, pop, no-op)
+    p_t  = t (push) | P[p_{t-1}] (pop) | p_{t-1} (no-op)     pointer to the top token
+    P[t] = p_{t-1}                                            link to the entry below
+    u_t  = W_u [x_t ; s_t],   r_t = u_{p_t}                   read the top of the stack
+    m_ti = 1 if token i is on the stack at time t             for stack-aware attention
+
+    To train it with gradient descent the pointer is kept as a distribution pi_t over
+    positions (a "superposition" of pointers).  With mode="hard" the controller takes the
+    arg-max operation and pi_t is exactly one-hot, i.e. the discrete stack of the
+    proposal; mode="soft" mixes the three outcomes with their probabilities;
+    mode="st" uses the hard forward pass with straight-through (soft) gradients.
+    Token 0 is a BOS sentinel that sits at the bottom of the stack (P[0] = 0)."""
+
+    def __init__(self, d, n_state, d_stack=32, mode="soft"):
+        super().__init__()
+        self.ctrl = nn.Linear(d + n_state + d_stack, 3)
+        self.u = nn.Linear(d + n_state, d_stack)
+        self.mode = mode
+        with torch.no_grad():  # start with a mild preference for no-op
+            self.ctrl.bias.copy_(torch.tensor([0.0, 0.0, 1.0]))
+
+    def forward(self, x, s, mode=None):
+        mode = mode or self.mode
+        B, T, _ = x.shape
+        U = self.u(torch.cat([x, s], -1))                          # (B, T, d_stack)
+        eye = torch.eye(T, device=x.device, dtype=x.dtype)
+        pi = eye[0].expand(B, T)                                    # pointer distribution
+        m = eye[0].expand(B, T)                                     # on-stack membership
+        r = U[:, 0]
+        prev_ptrs = [eye[0].expand(B, T)]                           # P[0] = 0 (sentinel)
+        pis, ms, rs, acts = [pi], [m], [r], [torch.zeros(B, 3, device=x.device)]
+        for t in range(1, T):
+            logits = self.ctrl(torch.cat([x[:, t], s[:, t], r], -1))
+            a_soft = logits.softmax(-1)
+            if mode == "soft":
+                a = a_soft
+            else:
+                a_hard = F.one_hot(logits.argmax(-1), 3).to(x.dtype)
+                a = a_hard if mode == "hard" else a_hard + a_soft - a_soft.detach()
+            P = torch.stack(prev_ptrs, 1)                           # (B, t, T): P[j] for j < t
+            pop = torch.einsum("bj,bjk->bk", pi[:, :t], P)          # pi_{t-1} followed through P
+            push = eye[t].expand(B, T)
+            prev_ptrs.append(pi)                                    # P[t] = p_{t-1}
+            new_pi = a[:, :1] * push + a[:, 1:2] * pop + a[:, 2:3] * pi
+            new_m = a[:, :1] * (m + push) + a[:, 1:2] * (m - pi) + a[:, 2:3] * m
+            new_m = torch.cat([torch.ones_like(new_m[:, :1]), new_m[:, 1:].clamp(0, 1)], 1)
+            pi, m = new_pi, new_m
+            r = torch.einsum("bk,bkd->bd", pi, U)                   # r_t = u_{p_t}
+            pis.append(pi); ms.append(m); rs.append(r); acts.append(a)
+        R = torch.stack(rs, 1)                                      # (B, T, d_stack)
+        M = torch.stack(ms, 1)                                      # (B, T, T): M[t, i] = m_ti
+        self.last_actions = torch.stack(acts, 1).detach()
+        return R, M
+
+
+# ------------------------------------------------------------------ blocks
+class Block(nn.Module):
+    """kind = 'base' | 'state' | 'stack' | 'rnn'
+
+    'rnn' is the State-Tracking block with attention removed: the same recurrent state,
+    but [x_t ; s_t] goes through a linear map instead of attention, so the only way
+    information moves between positions is the recurrence (a linear RNN, no attention)."""
+
+    def __init__(self, d, n_heads, kind, n_state=16, n_hh=4, d_stack=32, stack_mode="soft"):
+        super().__init__()
+        self.kind = kind
+        self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        d_in = d
+        if kind in ("state", "stack", "rnn"):
+            self.state = RecurrentState(d, n_state, n_hh)
+            d_in += n_state
+        if kind == "stack":
+            self.stack = PointerStack(d, n_state, d_stack, stack_mode)
+            self.lam = nn.Linear(d, n_heads)                        # lambda_t (one per head)
+            d_in += d_stack
+        if kind == "rnn":
+            self.mix = nn.Linear(d_in, d)                           # replaces attention
+        else:
+            self.attn = CausalAttention(d_in, d, n_heads)
+        self.mlp = MLP(d)
+
+    def forward(self, x, stack_mode=None):
+        h = self.ln1(x)
+        bias = None
+        if self.kind == "rnn":
+            x = x + self.mix(torch.cat([h, self.state(h)], -1))     # no token mixing but s_t
+            return x + self.mlp(self.ln2(x))
+        if self.kind == "base":
+            z = h                                                   # z_t = x_t
+        else:
+            s = self.state(h)
+            if self.kind == "state":
+                z = torch.cat([h, s], -1)                           # z_t = [x_t ; s_t]
+            else:
+                R, M = self.stack(h, s, stack_mode)
+                z = torch.cat([h, s, R], -1)                        # z_t = [x_t ; s_t ; r_t]
+                lam = self.lam(h).transpose(1, 2)                   # (B, H, T)
+                bias = lam.unsqueeze(-1) * M.unsqueeze(1)           # lambda_t * m_ti
+        x = x + self.attn(z, bias)
+        return x + self.mlp(self.ln2(x))
+
+
+class SeqModel(nn.Module):
+    def __init__(self, vocab, n_out, kind="base", d=64, n_heads=4, n_layers=2, **kw):
+        super().__init__()
+        self.emb = nn.Embedding(vocab, d)
+        self.blocks = nn.ModuleList([Block(d, n_heads, kind, **kw) for _ in range(n_layers)])
+        self.ln = nn.LayerNorm(d)
+        self.head = nn.Linear(d, n_out)
+
+    def forward(self, tokens, stack_mode=None):
+        x = self.emb(tokens)
+        for blk in self.blocks:
+            x = blk(x, stack_mode)
+        return self.head(self.ln(x))
+
+
+class LSTMModel(nn.Module):
+    """A standard 2-layer LSTM language model: embedding -> LSTM -> LayerNorm -> linear head.
+    hidden=88 gives about the same parameter count as the 2-layer State-Tracking
+    Transformer at width 64 (about 117k on the parity task)."""
+
+    def __init__(self, vocab, n_out, d=64, hidden=88, n_layers=2, **kw):
+        super().__init__()
+        self.emb = nn.Embedding(vocab, d)
+        self.lstm = nn.LSTM(d, hidden, num_layers=n_layers, batch_first=True)
+        self.ln = nn.LayerNorm(hidden)
+        self.head = nn.Linear(hidden, n_out)
+
+    def forward(self, tokens, stack_mode=None):
+        y, _ = self.lstm(self.emb(tokens))
+        return self.head(self.ln(y))
+
+
+class FieldEmbedding(nn.Module):
+    """Embeds a token as the sum of one vector per part (kind, notebook, shuffle, key,
+    value) instead of one vector per whole token.  `fields` is the task's table of part
+    indices, -1 where a token has no such part.  The key table is shared by entries and
+    stream tokens, since it is the same symbol in both."""
+
+    def __init__(self, fields, d):
+        super().__init__()
+        self.register_buffer("fields", torch.as_tensor(fields), persistent=False)
+        sizes = [int(c.max()) + 1 for c in fields.T]
+        self.tables = nn.ModuleList(nn.Embedding(n + 1, d, padding_idx=n) for n in sizes)
+        self.sizes = sizes
+
+    def forward(self, tokens):
+        f = self.fields[tokens]                                     # (B, T, 5)
+        out = 0
+        for i, (tab, n) in enumerate(zip(self.tables, self.sizes)):
+            idx = f[..., i]
+            out = out + tab(torch.where(idx < 0, torch.full_like(idx, n), idx))
+        return out
+
+
+def build_model(kind, vocab, n_out, d=64, n_layers=2, fields=None, **kw):
+    """kind: 'base' (Transformer), 'state' (State-Tracking Transformer), 'stack',
+    'rnn' (the same recurrence without attention) or 'lstm'.  With `fields` (a task's
+    table of token parts) the token embedding is a FieldEmbedding."""
+    if kind == "lstm":
+        model = LSTMModel(vocab, n_out, d=d, n_layers=n_layers)
+    else:
+        model = SeqModel(vocab, n_out, kind, d=d, n_layers=n_layers, **kw)
+    if fields is not None:
+        model.emb = FieldEmbedding(fields, d)
+    return model
+
+
+ARCHS = {
+    "Transformer": "base",
+    "State-Tracking Transformer": "state",
+    "Stack + State Transformer": "stack",
+    "Recurrence only (no attention)": "rnn",
+    "LSTM": "lstm",
+}

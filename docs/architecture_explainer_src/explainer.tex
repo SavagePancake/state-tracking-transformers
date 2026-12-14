@@ -1,0 +1,558 @@
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=1in]{geometry}
+\usepackage{mathptmx}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs,array,tabularx}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{needspace}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage[most]{tcolorbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.misc}
+\usepackage[colorlinks=true,linkcolor=deckblue,urlcolor=deckblue,citecolor=deckblue]{hyperref}
+
+% ---- palette taken from the slide deck
+\definecolor{deckblue}{HTML}{3C78D8}
+\definecolor{deckorange}{HTML}{E69138}
+\definecolor{deckband}{HTML}{C9DAF8}
+\definecolor{deckcard}{HTML}{F4F7FD}
+\definecolor{deckline}{HTML}{A4C2F4}
+\definecolor{deckgray}{HTML}{9E9E9E}
+\definecolor{ink}{HTML}{1A1A1A}
+\definecolor{muted}{HTML}{4D4D4D}
+\definecolor{orangecard}{HTML}{FDF3E7}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\setlist{itemsep=2pt,topsep=2pt}
+\captionsetup{font=small,labelfont=bf,labelsep=period}
+
+\titleformat{\section}{\Large\bfseries\color{ink}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries\color{ink}}{\thesubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{14pt}{4pt}
+\titlespacing*{\subsection}{0pt}{10pt}{2pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\fancyfoot[L]{\small\color{muted}Adding State Tracking to Transformers}
+\fancyfoot[R]{\small\color{muted}\thepage}
+
+% ---- boxes
+\newtcolorbox{keybox}[1][]{enhanced,colback=deckcard,colframe=deckline,boxrule=0.6pt,arc=2pt,
+  left=8pt,right=8pt,top=6pt,bottom=6pt,fonttitle=\bfseries\color{ink},coltitle=ink,
+  colbacktitle=deckband,title={#1},before skip=8pt,after skip=8pt}
+\newtcolorbox{toybox}[1][]{enhanced,breakable,colback=white,colframe=deckblue,boxrule=0.8pt,arc=2pt,
+  left=8pt,right=8pt,top=6pt,bottom=6pt,fonttitle=\bfseries,coltitle=white,colbacktitle=deckblue,
+  title={#1},before skip=8pt,after skip=8pt}
+\newtcolorbox{toyboxo}[1][]{enhanced,breakable,colback=white,colframe=deckorange,boxrule=0.8pt,arc=2pt,
+  left=8pt,right=8pt,top=6pt,bottom=6pt,fonttitle=\bfseries,coltitle=white,colbacktitle=deckorange,
+  title={#1},before skip=8pt,after skip=8pt}
+\newtcolorbox{eqbox}{enhanced,colback=deckcard,colframe=deckline,boxrule=0.6pt,arc=2pt,
+  left=6pt,right=6pt,top=2pt,bottom=4pt,before skip=6pt,after skip=6pt}
+
+\newcommand{\vect}[1]{\bm{#1}}
+\newcommand{\tok}[1]{\texttt{#1}}
+\newcommand{\softmax}{\operatorname{softmax}}
+\newcommand{\argmax}{\operatorname{arg\,max}}
+
+\begin{document}
+
+% ======================================================================= title
+\begin{tcolorbox}[enhanced,colback=deckband,colframe=deckband,arc=0pt,left=14pt,right=14pt,top=14pt,bottom=12pt]
+{\fontsize{24}{28}\selectfont\color{ink} Adding State Tracking to Transformers}\\[6pt]
+{\large\color{muted} How the two architectures work: a plain-language guide with equations and worked toy examples}\\[4pt]
+{\small\color{muted} CPSC 7770 project \textbullet{} December 2026}
+\end{tcolorbox}
+
+\begin{keybox}[The short version]
+A standard transformer has no memory that carries from one token to the next. At every position it looks back over the whole input and works everything out again. That makes some very simple jobs, like keeping track of whether you have seen an odd or even number of 1s, surprisingly hard, especially on inputs longer than the ones it trained on.
+
+We test two fixes:
+\begin{enumerate}[leftmargin=18pt]
+\item \textbf{State-Tracking Transformer.} Every token carries a small \emph{state vector} $\vect{s}_t$ that is updated with a simple linear rule, $\vect{s}_t = A(\vect{x}_t)\,\vect{s}_{t-1} + \vect{b}(\vect{x}_t)$, and is glued onto the token before attention. It handles finite-state problems (parity, shuffling cups).
+\item \textbf{Stack + State Transformer.} Adds a \emph{stack} on top of the state. A small controller chooses push, pop or no-op at every step, a pointer remembers which earlier token is on top, and the top is read back in. It handles nested structure (brackets inside brackets).
+\end{enumerate}
+In small experiments both beat the standard transformer on all three test tasks once the inputs get longer than the training data (Section~\ref{sec:results}).
+\end{keybox}
+
+\setcounter{tocdepth}{1}
+\tableofcontents
+
+% ======================================================================= 1
+\section{What ``state tracking'' means}
+
+Think of the shell game: a ball sits under one of three cups, someone swaps the cups around, and you have to say where the ball ended up. You do not memorize the list of swaps. You keep one small fact, \emph{where the ball is right now}, and update it after each swap. That small fact is the \textbf{state}, and updating it step by step is \textbf{state tracking}.
+
+We use three toy tasks. In each one the model reads a sequence and must output the current state after every token.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Task & Example input & Correct output after each token & What the state is \\
+\midrule
+Parity & \tok{1 0 1 1} & \tok{1 1 0 1} (odd, odd, even, odd) & 1 bit: odd or even so far \\
+Shell game ($S_3$) & swap 1\&2, swap 2\&3, swap 1\&3 & ball under cup 2, 3, 1 & which cup has the ball (in the real task: the whole arrangement, 6 possibilities) \\
+Brackets (Dyck-3) & \tok{( [ ] ( ) )} & \tok{( [ ( ( (} empty & the list of brackets still open, in order (a stack) \\
+\bottomrule
+\end{tabularx}
+\caption{The three toy tasks. For brackets, the output is the type of the innermost bracket that is still open, which tells you which closing bracket is allowed next.}
+\label{tab:tasks}
+\end{table}
+
+There is an important difference between them. Parity and the shell game have a \emph{fixed, finite} number of states (2 and 6), however long the input gets. These are \emph{regular languages}: a finite-state machine can solve them. Brackets are different: the amount you must remember grows with how deeply the brackets are nested. That is a \emph{context-free language} and needs a stack. This is why there are two architectures: the first adds a finite state, the second adds a stack.
+
+% ======================================================================= 2
+\section{The baseline: a standard transformer}
+
+Each layer of a standard (causal) transformer turns the token vectors $\vect{x}_1,\dots,\vect{x}_T$ into new vectors $\vect{y}_1,\dots,\vect{y}_T$ like this:
+\begin{eqbox}
+\begin{align*}
+\vect{q}_t &= W_Q\vect{x}_t, \qquad \vect{k}_t = W_K\vect{x}_t, \qquad \vect{v}_t = W_V\vect{x}_t
+  && \text{(query, key, value)}\\
+e_{ti} &= \frac{\vect{q}_t^{\top}\vect{k}_i}{\sqrt{d_k}} \quad (i \le t)
+  && \text{(how relevant is token $i$ to token $t$?)}\\
+\vect{y}_t &= \sum_{i=1}^{t} \softmax_i(e_{ti})\,\vect{v}_i
+  && \text{(weighted average of earlier tokens)}
+\end{align*}
+\end{eqbox}
+followed by a residual connection and a small MLP. The key thing to notice: \textbf{nothing is carried from position $t-1$ to position $t$}. Position $t$ just looks back at all of $\vect{x}_1,\dots,\vect{x}_t$ again. With $L$ layers, it gets $L$ rounds of looking back, and $L$ is fixed no matter how long the input is.
+
+\begin{toybox}[Toy example A: how could a transformer do parity?]
+Take the input \tok{1 0 1 1}. At $t=4$ the answer is ``odd''. A transformer has no running bit to flip, so one natural strategy is: attend equally to every token so far and average them,
+\[
+\vect{y}_4 = \tfrac14\,(1+0+1+1) = 0.75 ,
+\]
+then let the MLP turn ``fraction of ones = 0.75 at position 4'' into ``3 ones, so odd''. This works for short inputs, but look at what the MLP has to learn. At position 100, the fractions for 50 ones and 51 ones are 0.50 and 0.51, and the answer must flip between them. The gaps shrink like $1/t$, and the MLP must flip its answer back and forth on a grid that gets finer the longer the input is. Lengths it never saw in training put it on parts of that grid it never learned.
+
+That is exactly what we measured: the baseline gets 96\% of parity outputs right at the training length (32 tokens) but only 62\% at 128 tokens, where guessing gets 50\%.
+\end{toybox}
+
+The shell game is even harder for a transformer, because \textbf{order matters}: ``swap 1\&2 then swap 2\&3'' does not do the same thing as ``swap 2\&3 then swap 1\&2'' (Toy example C shows this). You cannot solve it by counting. For the 5-cup version ($S_5$) there is a theoretical result saying fixed-depth transformers cannot solve it in general unless a widely believed complexity conjecture is false \cite{merrill2023,liu2023}. $S_3$ is not covered by that result, but in our runs the baseline still never learned it, reaching only 38\% even at the training length (chance is 17\%).
+
+% ======================================================================= 3
+\section{Architecture 1: the State-Tracking Transformer}
+
+\subsection{The idea and the equations}
+Keep a small running state $\vect{s}_t$ (16 numbers in our runs) next to the token stream, update it with a linear rule, and hand it to attention together with the token:
+
+\begin{eqbox}
+\begin{align}
+\vect{s}_t &= A(\vect{x}_t)\,\vect{s}_{t-1} + \vect{b}(\vect{x}_t)
+  && \text{(update the state; $A$ and $\vect{b}$ depend on the current input)} \label{eq:state}\\
+\vect{z}_t &= [\,\vect{x}_t \,;\, \vect{s}_t\,]
+  && \text{(glue the state onto the token)} \label{eq:concat}\\
+\vect{q}_t &= W_Q\vect{z}_t,\quad \vect{k}_t = W_K\vect{z}_t,\quad \vect{v}_t = W_V\vect{z}_t
+  && \text{(attention exactly as before, but on $\vect{z}$)} \notag
+\end{align}
+\end{eqbox}
+
+$A(\vect{x}_t)$ is an $n\times n$ matrix and $\vect{b}(\vect{x}_t)$ an $n$-vector, both computed from the current token. Equation~\eqref{eq:state} is the same kind of update a finite-state machine does: read a symbol, move to a new state. A useful way to picture it is \textbf{adding the state as extra words}: every token now arrives at attention with a note attached saying where the process was at that moment. Every layer has its own state.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  tokbox/.style={draw=deckgray,fill=gray!8,rounded corners=2pt,minimum width=12mm,minimum height=6mm},
+  stbox/.style={draw=deckblue,fill=deckblue!10,rounded corners=2pt,minimum width=12mm,minimum height=6mm},
+  cat/.style={circle,draw=muted,fill=white,inner sep=1pt,minimum size=6mm},
+  arr/.style={-{Stealth[length=2mm]},draw=muted},
+  sarr/.style={-{Stealth[length=2mm]},draw=deckblue,thick}]
+\foreach \i/\x in {1/0,2/3,3/6} {
+  \node[tokbox] (x\i) at (\x,2.4) {$\vect{x}_{\i}$};
+  \node[stbox]  (s\i) at (\x,1.2) {$\vect{s}_{\i}$};
+  \node[cat]    (c\i) at (\x,0)   {$;$};
+  \draw[arr] (x\i) -- (s\i);
+  \draw[arr] (s\i) -- (c\i);
+  \draw[arr] (x\i.west) -- ++(-0.45,0) |- (c\i.west);
+  \node[right=0pt of c\i, font=\scriptsize, text=muted] {$\vect{z}_{\i}$};
+}
+\draw[sarr] (s1) -- node[above,font=\scriptsize,text=deckblue]{$A(\vect{x}_2)$} (s2);
+\draw[sarr] (s2) -- node[above,font=\scriptsize,text=deckblue]{$A(\vect{x}_3)$} (s3);
+\node[draw=deckline,fill=deckband,rounded corners=2pt,minimum width=78mm,minimum height=7mm] (att) at (3,-1.3) {standard causal self-attention on $\vect{z}_1,\vect{z}_2,\vect{z}_3$};
+\foreach \i in {1,2,3} { \draw[arr] (c\i) -- (c\i |- att.north); \draw[arr] (c\i |- att.south) -- ++(0,-0.5) node[below] {$\vect{y}_{\i}$}; }
+\end{tikzpicture}
+\caption{Architecture 1. A linear recurrence runs alongside the tokens (blue). Each token is concatenated with its state ($;$) and then ordinary causal attention runs on the result.}
+\end{figure}
+
+\subsection{Two toy examples, worked by hand}
+
+\begin{toybox}[Toy example B: parity with a one-number state]
+Let the state be a single number. Choose
+\[
+A(\texttt{1}) = -1, \qquad A(\texttt{0}) = +1, \qquad b(\texttt{0}) = b(\texttt{1}) = 0,
+\]
+and let the start-of-sequence token set $s_0 = 1$. Reading a \tok{1} flips the sign; reading a \tok{0} leaves it alone. For the input \tok{1 0 1 1}:
+\begin{center}\small
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+$t$ & $x_t$ & $A(x_t)$ & $s_t = A(x_t)\,s_{t-1}$ & parity $=(1-s_t)/2$ & correct? \\
+\midrule
+0 & start & & $1$ & 0 (even) & \\
+1 & 1 & $-1$ & $-1\cdot 1 = -1$ & 1 (odd) & \checkmark \\
+2 & 0 & $+1$ & $+1\cdot(-1) = -1$ & 1 (odd) & \checkmark \\
+3 & 1 & $-1$ & $-1\cdot(-1) = +1$ & 0 (even) & \checkmark \\
+4 & 1 & $-1$ & $-1\cdot 1 = -1$ & 1 (odd) & \checkmark \\
+\bottomrule
+\end{tabular}
+\end{center}
+The answer is now sitting in $s_t$ at every position, and it is exactly $\pm 1$ at position 4, 40 or 4000. Nothing about it gets harder with length. That is why the state models stayed far above the baseline on long parity inputs. Note the $-1$: a state update can only flip a sign if $A$ is allowed to have \emph{negative} values (eigenvalues). We come back to this in Section~\ref{sec:householder}.
+\end{toybox}
+
+\begin{toybox}[Toy example C: the shell game with a three-number state]
+Let $\vect{s}_t\in\mathbb{R}^3$ be a one-hot vector: a 1 in the slot of the cup that hides the ball. A swap of two cups is a \emph{permutation matrix}. For example
+\[
+A(\text{swap 1\&2}) = \begin{pmatrix}0&1&0\\1&0&0\\0&0&1\end{pmatrix},\qquad
+A(\text{swap 2\&3}) = \begin{pmatrix}1&0&0\\0&0&1\\0&1&0\end{pmatrix},\qquad
+A(\text{swap 1\&3}) = \begin{pmatrix}0&0&1\\0&1&0\\1&0&0\end{pmatrix}.
+\]
+Start with the ball under cup 1, $\vect{s}_0=(1,0,0)$, and set $\vect{b}=\vect{0}$:
+\begin{center}\small
+\begin{tabular}{@{}clcc@{}}
+\toprule
+$t$ & move $x_t$ & $\vect{s}_t = A(x_t)\,\vect{s}_{t-1}$ & ball under cup \\
+\midrule
+0 & start & $(1,0,0)$ & 1 \\
+1 & swap 1\&2 & $(0,1,0)$ & 2 \\
+2 & swap 2\&3 & $(0,0,1)$ & 3 \\
+3 & swap 1\&3 & $(1,0,0)$ & 1 \\
+4 & swap 1\&2 & $(0,1,0)$ & 2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\textbf{Order matters.} Starting from cup 1, ``swap 1\&2 then swap 2\&3'' leaves the ball under cup 3, but ``swap 2\&3 then swap 1\&2'' leaves it under cup 2. In matrix terms, $A_{23}A_{12}\neq A_{12}A_{23}$. A matrix-valued state handles this for free, because matrix multiplication keeps track of order. Counting cannot.
+
+In the real $S_3$ task the tokens are all 6 rearrangements of the cups, including the 3-cycles (every cup moves one place), and the target is the whole arrangement, not just one ball. The same idea works with a slightly bigger state.
+\end{toybox}
+
+\subsection{How the matrix \texorpdfstring{$A(\vect{x}_t)$}{A(x\_t)} is built}\label{sec:householder}
+
+We cannot let $A(\vect{x}_t)$ be any matrix: if it can stretch vectors, $\vect{s}_t$ blows up after a few hundred steps. Following DeltaProduct \cite{siems2025}, we build it from \emph{generalized Householder} factors:
+\begin{eqbox}
+\[
+A(\vect{x}_t) = \prod_{j=1}^{h}\left(I - \beta_j\,\vect{k}_j\vect{k}_j^{\top}\right), \qquad
+\vect{k}_j = \frac{W_j\vect{x}_t}{\lVert W_j\vect{x}_t\rVert}, \qquad
+\beta_j = 2\,\sigma(\vect{w}_j^{\top}\vect{x}_t)\in(0,2),
+\]
+\end{eqbox}
+with $h=4$ factors and $\sigma$ the logistic sigmoid. Each factor leaves every direction perpendicular to $\vect{k}_j$ alone and multiplies the $\vect{k}_j$ direction by $1-\beta_j$:
+
+\begin{center}\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+$\beta$ & 0 & 0.5 & 1 & 1.5 & 2 \\
+\midrule
+effect along $\vect{k}$ (eigenvalue $1-\beta$) & $1$ & $0.5$ & $0$ & $-0.5$ & $-1$ \\
+meaning & keep & fade & erase & fade and flip & flip (reflection) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+So every eigenvalue stays between $-1$ and $1$, and the state can never explode, at any length. At the same time $\beta=2$ gives a perfect reflection, which is what parity and permutations need. (Linear recurrences restricted to positive eigenvalues provably cannot do parity \cite{grazzi2025}.)
+
+\begin{toybox}[Toy example D: a reflection is a swap]
+Take $\vect{k} = \tfrac{1}{\sqrt2}(1,-1,0)$ and $\beta=2$. Then
+\[
+\vect{k}\vect{k}^{\top} = \tfrac12\begin{pmatrix}1&-1&0\\-1&1&0\\0&0&0\end{pmatrix},
+\qquad
+I - 2\vect{k}\vect{k}^{\top} = \begin{pmatrix}0&1&0\\1&0&0\\0&0&1\end{pmatrix} = A(\text{swap 1\&2}).
+\]
+One Householder factor is exactly one swap from Toy example C. Two factors make a 3-cycle:
+\[
+A(\text{swap 2\&3})\,A(\text{swap 1\&2}) = \begin{pmatrix}0&1&0\\0&0&1\\1&0&0\end{pmatrix},
+\]
+which moves the ball $1\to3$, $3\to2$, $2\to1$. Its eigenvalues are $1$ and $-\tfrac12\pm\tfrac{\sqrt3}{2}i$, a rotation. Since every rearrangement of $n$ cups is a product of at most $n-1$ swaps, $h=4$ factors per token are enough for any rearrangement of up to 5 cups.
+\end{toybox}
+
+The other pieces are simple: $\vect{b}(\vect{x}_t)=W_b\vect{x}_t$, and $\vect{s}_t$ is RMS-normalized before it is concatenated, so its scale stays the same at every length.
+
+\subsection{Why it still trains in parallel}
+
+A recurrence sounds like it must run one step at a time, which is what made RNNs slow. But because the update is \emph{linear in $\vect{s}$}, each step is an affine map $f_t(\vect{s}) = A_t\vect{s}+\vect{b}_t$, and two steps combine into one map of the same kind:
+\begin{eqbox}
+\[
+f_2\circ f_1:\quad (A_2,\vect{b}_2)\circ(A_1,\vect{b}_1) = \bigl(A_2A_1,\; A_2\vect{b}_1+\vect{b}_2\bigr).
+\]
+\end{eqbox}
+This combine rule is associative, so the steps can be grouped in any order, for example as a tree.
+
+\begin{toybox}[Toy example E: the parity steps, combined as a tree]
+For \tok{1 0 1 1} the four steps are $(A,b) = (-1,0),\ (1,0),\ (-1,0),\ (-1,0)$, starting from $s_0=1$.
+\begin{center}
+\begin{tikzpicture}[font=\small,
+  n/.style={draw=deckline,fill=deckcard,rounded corners=2pt,inner sep=3pt},
+  arr/.style={-{Stealth[length=1.8mm]},draw=muted}]
+\node[n] (a) at (0,0) {$(-1,0)$}; \node[n] (b) at (2,0) {$(1,0)$};
+\node[n] (c) at (4,0) {$(-1,0)$}; \node[n] (d) at (6,0) {$(-1,0)$};
+\node[n] (ab) at (1,-1.2) {$(1\cdot{-1},\ 1\cdot0+0) = (-1,0)$};
+\node[n] (cd) at (5,-1.2) {$({-1}\cdot{-1},\ 0) = (1,0)$};
+\node[n,fill=deckband] (all) at (3,-2.4) {$(1\cdot{-1},\ 1\cdot 0+0) = (-1,0)$};
+\draw[arr] (a)--(ab); \draw[arr] (b)--(ab); \draw[arr] (c)--(cd); \draw[arr] (d)--(cd);
+\draw[arr] (ab)--(all); \draw[arr] (cd)--(all);
+\node[font=\scriptsize,text=muted] at (-1.4,0) {round 0};
+\node[font=\scriptsize,text=muted] at (-1.4,-1.2) {round 1};
+\node[font=\scriptsize,text=muted] at (-1.4,-2.4) {round 2};
+\end{tikzpicture}
+\end{center}
+So $s_4 = -1\cdot s_0 + 0 = -1$: odd, as before. Four steps took two rounds. In general $T$ steps take $\log_2 T$ rounds, and every round is one big batched matrix multiply. Our code uses the Hillis--Steele version of this scan, which produces every prefix $\vect{s}_1,\dots,\vect{s}_T$, not only the last one (\texttt{affine\_scan} in \texttt{models.py}).
+\end{toybox}
+
+\subsection{What attention does with the state}
+
+Because $\vect{z}_t=[\vect{x}_t;\vect{s}_t]$, the attention score between positions $t$ and $i$ splits into parts:
+\[
+\vect{q}_t^{\top}\vect{k}_i
+= \underbrace{\vect{x}_t^{\top}M_{xx}\vect{x}_i}_{\text{token vs.\ token}}
++ \underbrace{\vect{x}_t^{\top}M_{xs}\vect{s}_i + \vect{s}_t^{\top}M_{sx}\vect{x}_i}_{\text{token vs.\ state}}
++ \underbrace{\vect{s}_t^{\top}M_{ss}\vect{s}_i}_{\text{state vs.\ state}},
+\]
+where the $M$'s are blocks of $W_Q^{\top}W_K$. The last term lets a token look for earlier tokens that were in a similar state (``when was the last time we were here?''), and since the values $\vect{v}_i$ contain $\vect{s}_i$ too, attention can copy state information forward. In the parity example, a state-vs-state term $c\,s_t s_i$ with $c>0$ makes odd positions attend to odd positions and even to even.
+
+\subsection{What Architecture 1 cannot do}
+The state has a fixed size and bounded eigenvalues. That is ideal for problems with a fixed number of states, but nested brackets need memory that grows with the input. After \tok{( [ ( [ ( [ \dots} the model must remember the whole order of what is still open. A 16-number state can count the depth, but it cannot reliably store an arbitrarily long list of bracket types. That is the job of the stack.
+
+% ======================================================================= 4
+\section{Architecture 2: the Stack + State Transformer}
+
+\subsection{Why a stack}
+For brackets, knowing the \emph{depth} is not enough: \tok{( [} and \tok{[ (} both have depth 2, but the next closer must be \tok{]} in the first case and \tok{)} in the second. What you need is the list of unclosed brackets in order, where you only ever touch the most recent one: open adds to the top (\emph{push}), close removes the top (\emph{pop}). That is a stack.
+
+\subsection{The seven steps}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\small,
+  b/.style={draw=muted,fill=white,rounded corners=2pt,minimum height=7mm,align=center},
+  bs/.style={draw=deckblue,fill=deckblue!10,rounded corners=2pt,minimum height=9mm,align=center},
+  bo/.style={draw=deckorange,fill=orangecard,rounded corners=2pt,minimum height=9mm,align=center},
+  ba/.style={draw=deckline,fill=deckband,rounded corners=2pt,minimum height=7mm,align=center},
+  arr/.style={-{Stealth[length=2mm]},draw=muted}]
+\node[b,minimum width=24mm] (in) at (0,0) {input $\vect{x}_t$};
+\node[bs,minimum width=34mm] (st) at (-3.6,-1.4) {state tracking\\ $\vect{s}_t = A_t\vect{s}_{t-1}+\vect{b}_t$};
+\node[bo,minimum width=34mm] (ctl) at (3.6,-1.4) {stack controller\\ push / pop / no-op};
+\node[bo,minimum width=34mm] (rd) at (3.6,-2.9) {read the top\\ $\vect{r}_t = \vect{u}_{p_t}$};
+\node[b,minimum width=60mm] (cat) at (0,-4.2) {concatenate $\vect{z}_t=[\vect{x}_t;\vect{s}_t;\vect{r}_t]$};
+\node[b,minimum width=60mm] (qkv) at (0,-5.3) {$Q, K, V$ projections};
+\node[ba,minimum width=60mm] (att) at (0,-6.4) {softmax attention, scores $+\,\lambda_t m_{ti}$};
+\draw[arr] (in) -| (st); \draw[arr] (in) -| (ctl); \draw[arr] (st) -- (ctl);
+\draw[arr] (ctl) -- (rd); \draw[arr] (in) -- (cat);
+\draw[arr] (st) |- (cat); \draw[arr] (rd) |- (cat);
+\draw[arr] (cat) -- (qkv); \draw[arr] (qkv) -- (att);
+\draw[arr] (att) -- ++(0,-0.75) node[below,font=\scriptsize,text=muted] {output $\to$ residual + MLP};
+\draw[arr,dashed,draw=deckorange] (rd.east) -- ++(0.5,0) |- node[pos=0.25,right,font=\scriptsize,text=deckorange]{$\vect{r}_{t-1}$ at next step} (ctl.east);
+\end{tikzpicture}
+\caption{Architecture 2 (one layer). Blue is the state from Architecture 1; orange is the stack. The stack also adds a bonus $\lambda_t m_{ti}$ to the attention scores of tokens that are still on the stack.}
+\end{figure}
+
+\begin{eqbox}
+\begin{align*}
+&\textbf{1. State:} && \vect{s}_t = A(\vect{x}_t)\,\vect{s}_{t-1} + \vect{b}(\vect{x}_t)\\
+&\textbf{2. Choose an operation:} && \vect{a}_t = \softmax\!\bigl(W_a[\vect{x}_t;\vect{s}_t;\vect{r}_{t-1}] + \vect{b}_a\bigr) = (p_{\text{push}},\, p_{\text{pop}},\, p_{\text{no-op}}),\quad o_t = \argmax \vect{a}_t\\
+&\textbf{3. Move the pointer:} && p_t = \begin{cases} t & \text{push}\\ P[p_{t-1}] & \text{pop}\\ p_{t-1} & \text{no-op}\end{cases}
+  \qquad P[t] = p_{t-1}\\
+&\textbf{4. Read the top:} && \vect{u}_t = W_u[\vect{x}_t;\vect{s}_t], \qquad \vect{r}_t = \vect{u}_{p_t}\\
+&\textbf{5. Combine:} && \vect{z}_t = [\vect{x}_t;\vect{s}_t;\vect{r}_t]\\
+&\textbf{6. Attention:} && \vect{q}_t = W_Q\vect{z}_t,\ \vect{k}_t = W_K\vect{z}_t,\ \vect{v}_t = W_V\vect{z}_t\\
+&\textbf{7. Stack-aware scores:} && e_{ti} = \frac{\vect{q}_t^{\top}\vect{k}_i}{\sqrt{d_k}} + \lambda_t\, m_{ti},\qquad
+  \vect{y}_t = \sum_{i\le t}\softmax_i(e_{ti})\,\vect{v}_i
+\end{align*}
+\end{eqbox}
+
+In words:
+\begin{itemize}[leftmargin=14pt]
+\item $p_t$ is the \emph{position of the token that is on top of the stack} after step $t$.
+\item $P[i]$ is a \emph{link}: for a token that was pushed, it points to the token that was on top just before it, i.e.\ the entry underneath it. Pushing creates a new link; popping follows one.
+\item $\vect{u}_i$ is what token $i$ contributes when it is on top (its ``stack entry''); $\vect{r}_t$ is the entry currently on top.
+\item $m_{ti}=1$ if token $i$ is on the stack at time $t$, otherwise 0; $\lambda_t$ is a learned number (one per attention head, computed from $\vect{x}_t$) that says how much to favour those tokens.
+\end{itemize}
+The neat part is that the stack is never stored as a separate data structure. It is a linked list threaded through tokens the model has already seen: each token only has to remember its $\vect{u}_i$ and its link $P[i]$, right next to its key and value.
+
+\subsection{A complete walk-through}
+
+\begin{toyboxo}[Toy example F: running the stack on \tok{( [ ] ( ) )}]
+Position 0 is the start token (written $\varnothing$). It sits at the bottom of the stack forever, with $P[0]=0$, so popping an empty stack does nothing harmful. Suppose the controller has learned the obvious rule: push on an opening bracket, pop on a closing one.
+\begin{center}\small
+\begin{tabular}{@{}cccclccc@{}}
+\toprule
+$t$ & token & op & $p_t$ & rule used & stack (bottom $\to$ top) & $\vect{r}_t$ & output \\
+\midrule
+0 & $\varnothing$ & -- & 0 & start & $\varnothing$ & $\vect{u}_0$ & empty \\
+1 & \tok{(} & push & 1 & $p_1=1$, link $P[1]=0$ & $\varnothing$ \tok{(}$_1$ & $\vect{u}_1$ & \tok{(} \\
+2 & \tok{[} & push & 2 & $p_2=2$, link $P[2]=1$ & $\varnothing$ \tok{(}$_1$ \tok{[}$_2$ & $\vect{u}_2$ & \tok{[} \\
+3 & \tok{]} & pop  & 1 & $p_3=P[p_2]=P[2]=1$ & $\varnothing$ \tok{(}$_1$ & $\vect{u}_1$ & \tok{(} \\
+4 & \tok{(} & push & 4 & $p_4=4$, link $P[4]=1$ & $\varnothing$ \tok{(}$_1$ \tok{(}$_4$ & $\vect{u}_4$ & \tok{(} \\
+5 & \tok{)} & pop  & 1 & $p_5=P[p_4]=P[4]=1$ & $\varnothing$ \tok{(}$_1$ & $\vect{u}_1$ & \tok{(} \\
+6 & \tok{)} & pop  & 0 & $p_6=P[p_5]=P[1]=0$ & $\varnothing$ & $\vect{u}_0$ & empty \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{center}
+\begin{tikzpicture}[font=\small,
+  t/.style={draw=muted,fill=white,rounded corners=2pt,minimum width=9mm,minimum height=7mm},
+  lk/.style={-{Stealth[length=2mm]},draw=deckorange,thick}]
+\foreach \i/\s in {0/$\varnothing$,1/\tok{(},2/\tok{[},3/\tok{]},4/\tok{(},5/\tok{)},6/\tok{)}} {
+  \node[t] (n\i) at (1.6*\i,0) {\s};
+  \node[below=1pt of n\i,font=\scriptsize,text=muted] {\i};
+}
+\draw[lk] (n1.north) to[out=110,in=70] node[above left,font=\scriptsize]{$P[1]$} (n0.north);
+\draw[lk] (n2.north) to[out=110,in=70] node[above right,font=\scriptsize]{$P[2]$} (n1.north);
+\draw[lk] (n4.north) to[out=125,in=55] node[above,font=\scriptsize]{$P[4]$} (n1.north);
+\end{tikzpicture}
+\end{center}
+The orange arrows are the links created by the three pushes. At step 3 the pointer is at token 2 and the closer \tok{]} follows token 2's link back to token 1. At step 5 the pointer is at token 4 and follows \emph{its} link, also back to token 1, skipping the already-closed pair at positions 2 and 3 entirely. At every step $\vect{r}_t$ is the entry of the innermost open bracket, which is exactly the answer the task asks for. Our code reproduces this table exactly when its controller is set by hand to this rule.
+\end{toyboxo}
+
+\Needspace{16\baselineskip}
+\begin{toyboxo}[Toy example G: the stack-aware attention bonus]
+At step 5 the tokens on the stack are the start token and token 1: $m_{5,\cdot} = (1,1,0,0,0,0)$ for positions $0,\dots,5$. Suppose the plain attention scores happen to be
+\[
+\frac{\vect{q}_5^{\top}\vect{k}_i}{\sqrt{d_k}} = (0.2,\ 0.5,\ 0.4,\ 0.1,\ 0.9,\ 0.3), \qquad \lambda_5 = 2 .
+\]
+\begin{center}\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+position $i$ & 0 ($\varnothing$) & 1 \tok{(} & 2 \tok{[} & 3 \tok{]} & 4 \tok{(} & 5 \tok{)} \\
+\midrule
+attention weight without the bonus & 13\% & 18\% & 16\% & 12\% & 27\% & 15\% \\
+attention weight with $+\lambda_5 m_{5i}$ & 33\% & \textbf{44\%} & 5\% & 4\% & 9\% & 5\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+Without the bonus, the biggest weight goes to token 4, a bracket that was just closed. With it, attention concentrates on token 1, the bracket that is still open and will need closing next. The model learns $\lambda_t$, so it can turn the bonus up or down (or negative) per head and per token.
+\end{toyboxo}
+
+\subsection{Training the controller: a soft stack}
+
+The $\argmax$ in step 2 has no gradient, so the controller could never learn from the task loss. During training we therefore run a \emph{soft} version: instead of one pointer $p_t$, keep a probability distribution $\vect{\pi}_t$ over positions (``how likely is each token to be on top?''), and mix the three outcomes by their probabilities:
+\begin{eqbox}
+\begin{align*}
+\vect{\pi}_t &= p_{\text{push}}\,\vect{e}_t + p_{\text{pop}}\,\textstyle\sum_j \pi_{t-1}[j]\,\vect{P}[j] + p_{\text{no-op}}\,\vect{\pi}_{t-1},
+\qquad \vect{P}[t] = \vect{\pi}_{t-1}\\
+\vect{r}_t &= \textstyle\sum_i \pi_t[i]\,\vect{u}_i\\
+\vect{m}_t &= p_{\text{push}}(\vect{m}_{t-1}+\vect{e}_t) + p_{\text{pop}}(\vect{m}_{t-1}-\vect{\pi}_{t-1}) + p_{\text{no-op}}\,\vect{m}_{t-1}
+\end{align*}
+\end{eqbox}
+Here $\vect{e}_t$ is the one-hot vector for position $t$. When $\vect{a}_t$ is exactly one-hot, these formulas reduce to the discrete stack above, so the soft stack is a smooth version of the same machine.
+
+\Needspace{14\baselineskip}
+\begin{toyboxo}[Toy example H: one soft step]
+Go back to step 3 of Toy example F (the token \tok{]}), but suppose the controller is only fairly sure: $\vect{a}_3 = (p_{\text{push}}, p_{\text{pop}}, p_{\text{no-op}}) = (0.1,\ 0.8,\ 0.1)$. Before the step, the pointer is certainly at token 2, so $\vect{\pi}_2=\vect{e}_2$, and popping would lead to $P[2]=\vect{e}_1$. Then
+\[
+\vect{\pi}_3 = 0.1\,\vect{e}_3 + 0.8\,\vect{e}_1 + 0.1\,\vect{e}_2,
+\qquad
+\vect{r}_3 = 0.8\,\vect{u}_1 + 0.1\,\vect{u}_2 + 0.1\,\vect{u}_3 .
+\]
+The read is mostly the correct entry (token 1, the open \tok{(}) with a little blur. If the blur hurts the prediction, the gradient pushes $p_{\text{pop}}$ toward 1. As training goes on the decisions sharpen. At test time we can run either the soft stack or the hard $\argmax$ stack. We report both in Table~\ref{tab:results}.
+\end{toyboxo}
+
+\subsection{Cost and parallelism}
+The state part still uses the parallel scan. The stack does not: step 2 reads $\vect{r}_{t-1}$, so step $t$ has to wait for step $t-1$, and our code runs a loop over positions (each step also touches a distribution over up to $t$ positions). This is the main thing to fix next. Dropping $\vect{r}_{t-1}$ from the controller input, or a DeltaStack-style formulation from our reading list, are the two routes we plan to try.
+
+% ======================================================================= 5
+\section{The three models side by side}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{30mm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+& Transformer & State-Tracking & Stack + State \\
+\midrule
+Memory carried between tokens & none: re-reads the prefix every time & a 16-number state $\vect{s}_t$ per layer & $\vect{s}_t$ plus a stack of earlier tokens \\
+What attention sees & $\vect{x}_t$ & $[\vect{x}_t;\vect{s}_t]$ & $[\vect{x}_t;\vect{s}_t;\vect{r}_t]$ \\
+Attention score & $\vect{q}^{\top}\vect{k}/\sqrt{d_k}$ & same & $+\,\lambda_t m_{ti}$ \\
+Designed for & general sequences & finite-state problems (regular languages) & nested structure (context-free languages) \\
+Training & fully parallel & parallel (prefix scan) & loop over positions for the stack \\
+Parameters in our runs & 100k & 117k & 136k \\
+\bottomrule
+\end{tabularx}
+\caption{What changes from one model to the next. All three share the same backbone: 2 layers, width 64, 4 attention heads, no positional encoding.}
+\end{table}
+
+% ======================================================================= 6
+\section{Early results}\label{sec:results}
+
+\textbf{Setup.} Each model was trained for 3000 steps on sequences of length 32 (AdamW, learning rate $10^{-3}$, batch 64), then tested on fresh sequences of length 32, 64 and 128. The score is per-token accuracy: the fraction of positions where the predicted state is right. Every configuration was trained with 3 random seeds. None of the models uses positional encodings, so the only thing that changes at test time is the length.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{accuracy_vs_length.png}
+\caption{Accuracy as the test sequences get longer than the training sequences (shaded). Lines are the mean of 3 seeds; the bands show the lowest and highest seed.}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Task & Model & length 32 (train) & length 64 & length 128 \\
+\midrule
+Parity & Transformer & 96.1 & 74.6 & 62.2 \\
+ & State-Tracking & 100.0 & 99.7 & 88.5 \;(78.8--100) \\
+ & Stack + State & 100.0 & 100.0 & \textbf{95.5} \;(90.1--99.6) \\
+ & \quad hard $\argmax$ stack at test time & 100.0 & 98.7 & 87.2 \\
+\midrule
+$S_3$ shell game & Transformer & 37.6 & 27.2 & 21.9 \\
+ & State-Tracking & 100.0 & 100.0 & \textbf{98.7} \\
+ & Stack + State & 100.0 & 100.0 & 98.1 \\
+ & \quad hard $\argmax$ stack at test time & 100.0 & 100.0 & 95.7 \\
+\midrule
+Brackets (Dyck-3) & Transformer & 99.9 & 98.1 & 92.0 \\
+ & State-Tracking & 100.0 & 99.7 & 97.9 \\
+ & Stack + State & 100.0 & 99.9 & \textbf{99.1} \\
+ & \quad hard $\argmax$ stack at test time & 99.8 & 99.5 & 98.8 \\
+\bottomrule
+\end{tabular}
+\caption{Per-token accuracy (\%), mean of 3 seeds; the range across seeds is shown where it is wide. Chance is 50\% for parity and 17\% for $S_3$.}
+\label{tab:results}
+\end{table}
+
+\textbf{What it says.}
+\begin{itemize}[leftmargin=14pt]
+\item The standard transformer fits parity and brackets at the training length, then degrades on longer inputs. It never learns the shell game at all.
+\item Adding the state fixes the shell game completely and keeps parity far above the baseline, although one of its three parity seeds dropped to 79\% at length 128.
+\item The stack model is best on brackets, the one task that needs a stack, and it was the most reliable on long parity. Switching it to the hard $\argmax$ stack at test time costs a few points on parity and $S_3$ and almost nothing on brackets.
+\end{itemize}
+
+\textbf{Caveats.} These are tiny models trained briefly, with 3 seeds each, and they are not size-matched (the new models have 17--36\% more parameters). We also tried the 5-cup version ($S_5$, 120 states): none of the three models got off chance in a 3000-step pilot, so it is left for the scaled-up experiments.
+
+% ======================================================================= 7
+\section{Where each equation lives in the code}
+
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Equation & Code (\texttt{models.py}) \\
+\midrule
+$A(\vect{x}_t)=\prod_j(I-\beta_j\vect{k}_j\vect{k}_j^{\top})$ & \texttt{RecurrentState.transition} \\
+$\vect{s}_t = A_t\vect{s}_{t-1}+\vect{b}_t$ via the parallel scan & \texttt{affine\_scan}, \texttt{RecurrentState.forward} \\
+$\vect{z}_t=[\vect{x}_t;\vect{s}_t]$ or $[\vect{x}_t;\vect{s}_t;\vect{r}_t]$ & \texttt{Block.forward} \\
+controller $\vect{a}_t$, pointer $p_t$ / $\vect{\pi}_t$, links $P$, read $\vect{r}_t$, membership $m_{ti}$ & \texttt{PointerStack.forward} \\
+$e_{ti} = \vect{q}_t^{\top}\vect{k}_i/\sqrt{d_k} + \lambda_t m_{ti}$ & \texttt{CausalAttention.forward} (the \texttt{bias} argument) \\
+tasks: parity, $S_3$/$S_5$, Dyck-3 & \texttt{tasks.py} \\
+training and evaluation & \texttt{train.py} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ======================================================================= refs
+\begin{thebibliography}{9}\small
+\setlength{\itemsep}{1pt}
+\bibitem{vaswani2017} A.~Vaswani et al. Attention is all you need. \emph{NeurIPS}, 2017.
+\bibitem{merrill2023} W.~Merrill and A.~Sabharwal. The parallelism tradeoff: limitations of log-precision transformers. \emph{TACL}, 2023.
+\bibitem{liu2023} B.~Liu, J.~T.~Ash, S.~Goel, A.~Krishnamurthy, C.~Zhang. Transformers learn shortcuts to automata. \emph{ICLR}, 2023.
+\bibitem{grazzi2025} R.~Grazzi, J.~Siems, A.~Zela, J.~K.~H.~Franke, F.~Hutter, M.~Pontil. Unlocking state-tracking in linear RNNs through negative eigenvalues. \emph{ICLR}, 2025.
+\bibitem{siems2025} J.~Siems et al. DeltaProduct: improving state-tracking in linear RNNs via Householder products. 2025.
+\bibitem{deletang2023} G.~Del\'etang et al. Neural networks and the Chomsky hierarchy. \emph{ICLR}, 2023.
+\bibitem{murty2023} S.~Murty, P.~Sharma, J.~Andreas, C.~D.~Manning. Pushdown layers: encoding recursive structure in transformer language models. \emph{EMNLP}, 2023.
+\bibitem{dusell2024} B.~DuSell and D.~Chiang. Stack attention: improving the ability of transformers to model hierarchical patterns. \emph{ICLR}, 2024.
+\end{thebibliography}
+
+\end{document}
