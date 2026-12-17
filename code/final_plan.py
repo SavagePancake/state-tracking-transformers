@@ -62,6 +62,47 @@ def jobs(diagnostics=False):
     return sorted(result,key=lambda j:(j["group"],j["priority"],j["seed"],j["setting"],ARCHS.index(j["arch"])))
 
 
+def priority(job):
+    # Keep the original job dictionaries immutable for leases and checkpoints.
+    return job["priority"] + (7 if job["group"] == "scaling" else 0)
+
+
+def extend(manifest, specs):
+    """Append new matched runs only. IDs and settings are derived, never supplied."""
+    result = list(manifest)
+    existing = {j["id"]: j for j in result}
+    archived = {(r["setting"], r["arch"], int(r["seed"])) for r in baseline_rows()}
+    templates = {j["task"]: j for j in manifest if j["kind"] == "main"}
+    if not isinstance(specs, list):
+        raise ValueError("extra runs must be a JSON list")
+    for spec in specs:
+        if not isinstance(spec, dict) or set(spec) - {"task","arch","seed","n","m","priority"}:
+            raise ValueError("invalid extra job fields")
+        task, arch = spec.get("task"), spec.get("arch")
+        seed, rank = spec.get("seed"), spec.get("priority", 13)
+        n, m = spec.get("n",3), spec.get("m",16)
+        if task not in templates or arch not in ARCHS:
+            raise ValueError("unknown task or architecture")
+        if any(type(x) is not int for x in (seed,rank,n,m)) or not (0 <= seed < 2**32 and rank >= 1 and n >= 3 and m >= 1):
+            raise ValueError("invalid seed, priority, notebook count or key count")
+        if "notebook" not in task and ("n" in spec or "m" in spec):
+            raise ValueError("n and m apply only to notebook tasks")
+        st = setting(task,n,m)
+        if (st,arch,seed) in archived:
+            raise ValueError("already in matched baseline CSV")
+        uid = f"{st}_{arch}_s{seed}_main_v1"
+        j = dict(templates[task], id=uid, setting=st, arch=arch, n=n, m=m,
+                 group="extra", priority=rank, seed=seed,
+                 heavy=arch=="stack" and "notebook" in task and n*m>=48)
+        if uid in existing:
+            if existing[uid] != j:
+                raise ValueError(f"cannot replace existing job {uid}")
+            continue
+        result.append(j)
+        existing[uid] = j
+    return result
+
+
 def atomic_json(path,value):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     tmp=path.with_suffix(path.suffix+".tmp")
@@ -114,6 +155,9 @@ def reports(root,manifest):
     fields=["id","group","priority","kind","setting","arch","mode","seed","n_params","longest","acc_train_len",
             "acc_beyond","last_acc","train_time_min","source"]
     atomic_csv(root/"runs.csv",rows,fields)
+    planned = {}
+    for row in [*rows, *manifest]:
+        planned.setdefault((row["setting"],row["arch"],row["kind"]),set()).add(int(row["seed"]))
     grouped={}
     for r in rows:
         k=(r["setting"],r["arch"],r["mode"],r["kind"],int(r["longest"]))
@@ -122,7 +166,7 @@ def reports(root,manifest):
     order={}
     for j in manifest:
         key=(j["setting"],j["kind"])
-        order[key]=min(order.get(key,(99,99)),(0 if j["group"]=="core" else 1,j["priority"]))
+        order[key]=min(order.get(key,float("inf")),priority(j))
     summaries=[]
     for (st,arch,mode,kind,longest),rs in grouped.items():
         def mean(k):
@@ -131,7 +175,7 @@ def reports(root,manifest):
         summaries.append({"setting":st,"arch":arch,"mode":mode,"kind":kind,"longest":longest,
                           "seeds":len({int(r["seed"]) for r in rs}),"acc_train_len":mean("acc_train_len"),
                           "acc_beyond":mean("acc_beyond"),"last_acc":mean("last_acc"),"n_params":mean("n_params")})
-    summaries.sort(key=lambda r:(order.get((r["setting"],r["kind"]),(2,99)),r["setting"],ARCHS.index(r["arch"]),r["mode"]))
+    summaries.sort(key=lambda r:(order.get((r["setting"],r["kind"]),float("inf")),r["setting"],ARCHS.index(r["arch"]),r["mode"]))
     atomic_csv(root/"summary.csv",summaries,["setting","arch","mode","kind","longest","seeds","n_params","acc_train_len","acc_beyond","last_acc"])
     lines=["# Final suite: live results","",
            "Mean accuracies over completed seeds only. Primary HSTT = soft inference; hard results separate.",
@@ -141,7 +185,8 @@ def reports(root,manifest):
     def pct(x):return "—" if x is None else f"{100*x:.1f}%"
     for r in summaries:
         st=r["setting"]+(" ("+r["kind"]+")" if r["kind"]!="main" else "")
-        lines.append(f"| {st} | {NAMES[r['arch']]} | {r['mode']} | {r['seeds']}/3 | {r['longest']} | {pct(r['acc_train_len'])} | {pct(r['acc_beyond'])} | {pct(r['last_acc'])} |")
+        target=len(planned[r["setting"],r["arch"],r["kind"]])
+        lines.append(f"| {st} | {NAMES[r['arch']]} | {r['mode']} | {r['seeds']}/{target} | {r['longest']} | {pct(r['acc_train_len'])} | {pct(r['acc_beyond'])} | {pct(r['last_acc'])} |")
     atomic_text(root/"summary.md","\n".join(lines)+"\n")
 
 

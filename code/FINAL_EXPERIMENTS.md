@@ -1,6 +1,6 @@
 # Final report: distributed experiment suite
 
-This is the new runner for the six-machine experiment plan. It leaves the original
+This is the new runner for the shared experiment plan. It leaves the original
 training and results intact. The core architecture labels are Transformer (`base`),
 LSTM, DeltaProduct, alternating DeltaProduct + Transformer (`hybrid`, DP first),
 STT (`state`), and HSTT (`stack`, hierarchical state-tracking Transformer).
@@ -14,11 +14,11 @@ stack results are not mixed into the matched comparison.
 
 | Group | Work | New runs |
 |---|---|---:|
-| Core (machines 1–3) | Nested Notebook (3 notebooks, 16 keys) | 18 |
+| Core | Nested Notebook (3 notebooks, 16 keys) | 18 |
 | Core | Nested Return | 18 |
 | Core | Hybrid + HSTT on all three original notebook sizes | 18 |
 | Core | Hybrid + parameter-matched HSTT on Parity, S3 and Dyck-3 | 18 |
-| Scaling (machines 4–6) | Nested Notebook: (3,4), (3,32), (5,16) | 54 |
+| Scaling | Nested Notebook: (3,4), (3,32), (5,16) | 54 |
 | Scaling | Original-style Notebook: (5,16), (8,16) | 36 |
 | **Default** | | **162** |
 
@@ -40,7 +40,55 @@ depth suite even if earlier weights were not saved. It does not overwrite the
 original matched records. If you still have the trusted matched weights, use
 `final_train.py --weights PATH` with the corresponding diagnostic job JSON
 instead of retraining (see below). The 21 extras are separate from the 162.
-Core and scaling groups can start simultaneously.
+Every worker shares one queue. Lower numbers run first. Existing job IDs,
+saved job dictionaries, checkpoints, and active leases stay unchanged. The
+original core/scaling labels are for reporting. The original local priorities
+remain in the immutable job files. Global dispatch adds 7 to scaling priorities.
+
+| Global priority | Tasks |
+|---|---|
+| 1 | Nested Notebook 3×16 |
+| 2 | Nested Return |
+| 3 | Notebook 3×16 |
+| 4 | Optional long diagnostics |
+| 5 | Notebook 3×4 and 3×32 |
+| 6 | Parity, S3 and Dyck |
+| 7 | Optional depth diagnostics |
+| 8–10 | Nested Notebook 3×4, 3×32, 5×16 in order |
+| 11–12 | Notebook 5×16, 8×16 in order |
+| 13 | Default for extra runs |
+
+Within a priority the existing manifest order breaks ties (seed, setting,
+architecture for built-in jobs). A worker takes the first pending job even if
+higher-priority jobs are still running. Retries return to their original rank.
+There is no memory-based reordering. Limit concurrency on low-memory hosts.
+
+### Upgrade from a83feecb07
+
+Apply the patch to the running revision without committing it. This keeps
+the existing SHA check intact. Stop only the server, back up the coordinator
+directory, then promptly restart with the same token, host, port, directory
+and diagnostics flag. Existing numbered clients can stay running. Restart any
+clients that have already exited. Keep downtime below the lease timeout.
+For new clients on the original revision, apply the patch before using the
+new CLI. Use the same revision everywhere when committing the upgrade later.
+
+### Optional additions
+
+Pass `--extra extra.json` when starting or restarting the coordinator.
+Here is a file that would add a single run if supplied.
+
+```json
+[{"task":"nested_notebook","n":4,"m":8,"arch":"stack","seed":0,"priority":13}]
+```
+
+Use one entry per seed and model. Supported tasks are parity, s3, dyck,
+notebook, nested_return and nested_notebook. Architecture IDs are base,
+lstm, deltaproduct, hybrid, state and stack. Notebook sizes default to 3×16.
+New runs inherit the matched training protocol. Repeating an identical
+addition is safe, omitting the file preserves it, and conflicting IDs are
+rejected. Additions only take effect at startup. New model or task code
+requires deploying compatible training code to all workers.
 
 ### Task details
 
@@ -71,7 +119,7 @@ Core and scaling groups can start simultaneously.
   Candidate-value errors are only an indirect tracking/lookup diagnostic, not
   proof of a particular internal error.
 
-## 1. Set up on all six computers
+## 1. Set up on all computers
 
 Use the **same Git commit** on every machine (the coordinator rejects mismatches).
 On each computer, in a terminal:
@@ -84,13 +132,13 @@ source .venv/bin/activate
 python -m pip install torch numpy
 ```
 
-If the repo already exists, use `git pull` instead of cloning. On Windows
+If the repo already exists, check the revision before changing it. On Windows
 activate with `.venv\Scripts\Activate.ps1` in PowerShell. All models run on CPU
 with one PyTorch thread per job by default; no CUDA or MPS is required.
 
 ## 2. Start the coordinator
 
-Choose a computer that will remain awake and reachable by the other five (the
+Choose a computer that will remain awake and reachable by all workers (the
 coordinator can also run a worker). The machines must be able to reach it
 over a trusted LAN or a private Tailscale network. Prefer binding to its private
 IP, not the public internet. The HTTP protocol is bearer-token authenticated
@@ -117,36 +165,24 @@ requires a different `--dir`, to avoid mixing incompatible experiments.
 
 ## 3. Start the workers
 
-On **each** computer, set the same token in the terminal session and run its
-numbered command. Substitute the coordinator's address. Do not commit the token.
+On each computer, set the same token privately. Use a separate terminal
+for the coordinator's own worker.
 
 ```sh
 export STT_TOKEN='PASTE_SESSION_TOKEN'
-# On computer 1:
-python code/distributed.py worker --machine 1 --url http://PRIVATE_IP:8765
-# On computer 2:
-python code/distributed.py worker --machine 2 --url http://PRIVATE_IP:8765
-# On computer 3:
-python code/distributed.py worker --machine 3 --url http://PRIVATE_IP:8765
-# On computer 4:
-python code/distributed.py worker --machine 4 --url http://PRIVATE_IP:8765
-# On computer 5:
-python code/distributed.py worker --machine 5 --url http://PRIVATE_IP:8765
-# On computer 6:
-python code/distributed.py worker --machine 6 --url http://PRIVATE_IP:8765
+python3 code/distributed.py worker --url http://PRIVATE_IP:8765
 ```
 
-Only run the command matching that computer's number. In PowerShell use
-`$env:STT_TOKEN = 'PASTE_SESSION_TOKEN'`. If the coordinator is itself one of
-the six machines, start its worker in a second terminal.
+Optionally add `--name "Helen"`. The default is the hostname. Each worker
+installation persists a random ID in its local cache. Keep that cache local
+and run one worker command per computer. A returning legacy hostname
+retains its score. Legacy workers keep their old checkpoint directories.
 
 By default each machine benchmarks 1, 2 and a RAM/CPU-capped maximum worker count
 (up to 4) on concurrent effective-batch STT updates, then chooses the highest
 measured throughput. Increase the maximum on machines with more RAM with
 `--max-workers 8`, lengthen calibration with `--benchmark-steps 50`, or bypass
-calibration with `--workers 3`. A machine with at least 4 GiB per concurrent slot
-gets preference for the large stack runs. Less capable machines can take such
-runs when no high-memory worker is active; HSTT microbatches are automatically
+calibration with `--workers 3`. HSTT microbatches are automatically
 chosen from 8/16/32/64 based on memory per worker. Large microbatches dramatically
 reduce Python/autograd overhead while preserving the effective batch of 64. Use
 `--microbatch 2` to lower memory consumption further, at the cost of speed.
@@ -158,23 +194,39 @@ for 3,000 training steps before evaluation. Microbatch 32 measured 2.09 s
 the soft HSTT jobs dominate the schedule and earlier overall time estimates
 should be treated as provisional.
 
-The coordinator dispatches priority comparisons before lower-priority work
-within each group. It sends seed 0 across models before seeds 1/2 of that
-priority. Each worker takes the next available job on completion, so faster
-machines automatically run more work. There is no fixed equal-count partition,
-and no need to transfer jobs between machines manually.
-
 ## 4. Watch results as they arrive
 
-On any joined computer:
+On the coordinator, run this from the repository root. Local mode reads the
+atomically saved queue without writing anything or requiring a token.
 
 ```sh
-python code/distributed.py status --url http://PRIVATE_IP:8765 --watch 15 --summary
+python3 code/distributed.py status --watch 15
 ```
 
-Status includes pending/leased/done/failed counts, active job, training step and
-last validation accuracy, hardware measurements, and failures. On the
-coordinator inspect:
+Green counts completed jobs. Red includes running, pending and failed jobs.
+The leaderboard credits each accepted job once to its final owner. Busy shows
+leased jobs / configured slots. A computer can remain listed after it goes
+offline. Avg step/s is effective optimizer steps per busy wall second across
+the machine. It includes evaluation and startup overhead, excludes idle gaps,
+and counts overlapping time once. Progress updates arrive in chunks, and
+retried jobs and stale in-flight jobs are excluded from the rate. A dash
+means insufficient data. This differs from the startup STT benchmark.
+The shared ETA simulates free slots across recently active computers, using
+observed durations, active progress and available benchmark speeds.
+Treat this as approximate, especially before
+the first expensive jobs finish. A failed job blocks a finish estimate until
+retried. Ctrl-C closes only the viewer.
+
+On another joined computer, use the authenticated endpoint. Older coordinators
+lack completion history and ETA over HTTP, so use local mode for those runs.
+
+```sh
+python3 code/distributed.py status --url http://PRIVATE_IP:8765 --watch 15
+```
+
+Add `--summary` for accuracy tables or `--json` for individual jobs, training
+steps, validation accuracy, hardware measurements and errors. Use `--no-color`
+or `NO_COLOR=1` for plain output. On the coordinator inspect:
 
 ```text
 .cache/final_coordinator/
@@ -186,7 +238,7 @@ coordinator inspect:
 ```
 
 Each worker keeps local checkpoints, logs and results under
-`.cache/final_workers/machine_N/JOB_ID/`. The coordinator receives the final
+`.cache/final_workers/worker_HASH/JOB_ID/`. The coordinator receives the final
 result JSON, not the model weights. Checkpoints are written after step 1, every
 250 steps and the final training step, using an atomic save. Restarting a worker
 on the same computer resumes from its own checkpoint. A different computer

@@ -1,4 +1,4 @@
-"""Six-computer pull scheduler for the final-suite CPU experiments.
+"""Shared priority scheduler for the final-suite CPU experiments.
 
 Run a coordinator on a trusted LAN/Tailscale connection; the workers claim
 priority-ordered jobs, heartbeat, and upload results as they finish. Faster
@@ -7,6 +7,7 @@ machines naturally claim more jobs. No shared filesystem or Git writes needed.
 import argparse
 import concurrent.futures
 import hmac
+import hashlib
 import json
 import os
 import platform
@@ -20,7 +21,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from final_plan import ROOT, jobs, reports, atomic_json
+from final_plan import ROOT, jobs, reports, atomic_json, extend, priority
+from stt_dashboard import monitor, snapshot
 
 
 def revision():
@@ -28,21 +30,28 @@ def revision():
 
 
 class Queue:
-    def __init__(self, path, manifest, lease=900, attempts=3, retry=False):
+    def __init__(self, path, manifest, lease=900, attempts=3, retry=False, extras=None):
         self.root=Path(path);self.root.mkdir(parents=True,exist_ok=True)
         (self.root/"results").mkdir(exist_ok=True)
-        self.manifest=manifest
-        self.by_id={j["id"]:j for j in manifest}
-        if len(self.by_id)!=len(manifest):raise ValueError("duplicate job ID")
         self.lock=threading.RLock(); self.lease=lease;self.attempts=attempts
         self.version=revision()
         self.statefile=self.root/"queue.json"
         if self.statefile.exists():
             self.state=json.loads(self.statefile.read_text())
-            if self.state["manifest"]!=manifest:
+            saved=self.state["manifest"]
+            if [j for j in saved if j["group"]!="extra"]!=manifest:
                 raise ValueError("manifest changed; use same --diagnostics setting or a new --dir")
+            manifest=saved
         else:
-            self.state={"manifest":manifest,"jobs":{},"machines":{}}
+            self.state={"jobs":{},"machines":{}}
+        if extras is not None:
+            manifest=extend(manifest,extras)
+        self.manifest=manifest
+        self.by_id={j["id"]:j for j in manifest}
+        if len(self.by_id)!=len(manifest):raise ValueError("duplicate job ID")
+        self.state.update(manifest=manifest, shared=True)
+        self.order=sorted(manifest,key=priority)
+        self.state["order"]=[j["id"] for j in self.order]
         for j in manifest:
             r=self.state["jobs"].setdefault(j["id"],{"status":"pending","attempts":0})
             result=self.root/"results"/(j["id"]+".json")
@@ -70,26 +79,32 @@ class Queue:
             self.reap()
             if p["revision"]!=self.version:
                 raise ValueError("worker Git commit differs from coordinator; git pull/restart")
-            group="core" if 1<=int(p["machine"])<=3 else "scaling" if 4<=int(p["machine"])<=6 else None
-            if not group:raise ValueError("machine must be 1..6")
-            p["group"]=group;p["seen"]=time.time()
-            self.state["machines"][p["name"]]=p
-            active_high=any(m["group"]==group and m.get("heavy_ok") and time.time()-m["seen"]<60
-                            for m in self.state["machines"].values())
-            # Preserve manifest priority/seed order among eligible jobs; prefer
-            # high-memory workers for expensive stack jobs even when lower-memory
-            # machines request first. Never permanently strand jobs.
-            pending=[j for j in self.manifest if j["group"]==group and self.state["jobs"][j["id"]]["status"]=="pending"]
-            if not p.get("heavy_ok") and active_high:
-                pending=[j for j in pending if not j["heavy"]]
+            name=p.get("name","")
+            if not isinstance(name,str) or not name.strip() or not name.isprintable():
+                raise ValueError("invalid worker name")
+            machines=self.state["machines"]
+            if "machine" not in p:
+                # Reuse the prior key for a returning legacy hostname, preserving wins.
+                for key, old in machines.items():
+                    if old.get("client_id") == p.get("client_id") and p.get("client_id"):
+                        name=key
+                        break
+                    if "machine" in old and key==f"machine{old['machine']}-{p.get('host')}":
+                        name=key
+                        break
+                else:
+                    if name in machines and machines[name].get("client_id")!=p.get("client_id"):
+                        raise ValueError("name taken, choose a different --name")
+            machines[name]=dict(p,name=name,display=p.get("display",p["name"]),seen=time.time())
+            pending=[j for j in self.order if self.state["jobs"][j["id"]]["status"]=="pending"]
             if pending:
                 j=pending[0];r=self.state["jobs"][j["id"]]
                 claim=secrets.token_hex(16)
-                r.update(status="leased",claim=claim,owner=p["name"],expires=time.time()+self.lease,
+                r.update(status="leased",claim=claim,owner=name,expires=time.time()+self.lease,
                          attempts=r["attempts"]+1,progress={},started=time.time())
                 self.save()
                 return {"job":j,"claim":claim,"lease_seconds":self.lease}
-            active=any(j["group"]==group and self.state["jobs"][j["id"]]["status"] in ("leased","pending") for j in self.manifest)
+            active=any(self.state["jobs"][j["id"]]["status"] in ("leased","pending") for j in self.manifest)
             self.save()
             return {"job":None,"finished":not active}
 
@@ -142,16 +157,7 @@ class Queue:
     def status(self):
         with self.lock:
             self.reap()
-            counts={}
-            running=[]
-            for j in self.manifest:
-                r=self.state["jobs"][j["id"]]
-                c=counts.setdefault(j["group"],{"pending":0,"leased":0,"done":0,"failed":0})
-                c[r["status"]]+=1
-                if r["status"]=="leased":
-                    running.append({"id":j["id"],"owner":r["owner"],"progress":r["progress"]})
-            return {"counts":counts,"running":running,"machines":list(self.state["machines"].values()),
-                    "failed":[{"id":j["id"],"error":self.state["jobs"][j["id"]].get("error")} for j in self.manifest if self.state["jobs"][j["id"]]["status"]=="failed"]}
+            return snapshot(self.state)
 
 
 def serve(a):
@@ -163,7 +169,8 @@ def serve(a):
                        setting="smoke",kind="smoke",n=3,m=4,batch=4,steps=2,train_len=8,
                        n_eval=4,eval_lens=[8,16],depth_eval=False,heavy=False)
                   for i,j in enumerate(selected)]
-    q=Queue(a.dir,manifest,a.lease,a.attempts,a.retry_failed)
+    q=Queue(a.dir,manifest,a.lease,a.attempts,a.retry_failed,
+            json.loads(a.extra.read_text()) if a.extra else None)
     token=a.token or os.environ.get("STT_TOKEN") or secrets.token_urlsafe(24)
     if len(token)<16:raise ValueError("use a random token of at least 16 characters")
     class Handler(BaseHTTPRequestHandler):
@@ -275,7 +282,17 @@ def calibrate(a,root,ram):
 
 
 def worker(a):
-    root=Path(a.dir).resolve()/f"machine_{a.machine}"
+    host=platform.node()
+    label=(a.name or host.removesuffix(".local")).strip()
+    if not label or not label.isprintable():
+        raise ValueError("choose a printable --name")
+    base=Path(a.dir).resolve()
+    base.mkdir(parents=True,exist_ok=True)
+    identity=base/"client_id"
+    if not identity.exists():
+        identity.write_text(secrets.token_hex(16))
+    client=identity.read_text().strip()
+    root=base/("worker_"+hashlib.sha256(client.encode()).hexdigest()[:16])
     root.mkdir(parents=True,exist_ok=True)
     ram=memory_gib()
     if a.workers=="auto":
@@ -283,12 +300,9 @@ def worker(a):
     else:
         n=int(a.workers);speed=None
         if n<1:raise ValueError("workers must be positive")
-    heavy_ok=(ram/n>=4) if ram else False
-    if a.allow_heavy:heavy_ok=True
-    name=f"machine{a.machine}-{platform.node()}"
-    profile={"machine":a.machine,"name":name,"revision":revision(),"workers":n,"ram_gib":ram,
-             "heavy_ok":heavy_ok,"steps_per_second":speed,"machine_type":platform.machine()}
-    print(f"{name}: {n} worker(s), RAM {ram:.1f} GiB, heavy jobs preferred: {heavy_ok}",flush=True)
+    profile={"host":host,"client_id":client,"name":label,"revision":revision(),"workers":n,
+             "ram_gib":ram,"steps_per_second":speed,"machine_type":platform.machine()}
+    print(f"{label}: {n} worker(s), RAM {ram:.1f} GiB",flush=True)
     stop=threading.Event()
     def slot(i):
         while not stop.is_set():
@@ -362,40 +376,56 @@ def worker(a):
 
 
 def status(a):
-    while True:
-        s=request(a,"/status")
-        print(json.dumps(s,indent=2))
-        if a.summary:print(request(a,"/summary")["markdown"])
-        if not a.watch:return
-        time.sleep(a.watch)
+    remote = (lambda path: request(a, path)) if a.url else None
+    try:
+        monitor(a.dir or ROOT/".cache/final_coordinator", a.watch, remote,
+                raw=a.json, summary=a.summary, no_color=a.no_color)
+    except KeyboardInterrupt:
+        pass
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="command",required=True)
     s=sub.add_parser("serve")
     s.add_argument("--dir",default=str(ROOT/".cache/final_coordinator"));s.add_argument("--host",default="127.0.0.1")
+    s.add_argument("--prompt-token",action="store_true",help="read existing token privately before serving")
     s.add_argument("--port",type=int,default=8765);s.add_argument("--token");s.add_argument("--diagnostics",action="store_true")
     s.add_argument("--lease",type=int,default=900);s.add_argument("--attempts",type=int,default=3)
     s.add_argument("--retry-failed",action="store_true")
+    s.add_argument("--extra",type=Path,help="append matched runs from a JSON list on startup")
     s.add_argument("--smoke",action="store_true",help="six tiny test jobs; requires separate --dir")
     w=sub.add_parser("worker")
-    w.add_argument("--machine",type=int,choices=range(1,7),required=True);w.add_argument("--url",required=True)
+    w.add_argument("--name",help="leaderboard name (defaults to hostname)");w.add_argument("--url",required=True)
     w.add_argument("--token");w.add_argument("--dir",default=str(ROOT/".cache/final_workers"))
     w.add_argument("--workers",default="auto");w.add_argument("--max-workers",type=int,default=4)
     w.add_argument("--threads",type=int,default=1);w.add_argument("--microbatch",type=int)
-    w.add_argument("--benchmark-steps",type=int,default=8);w.add_argument("--allow-heavy",action="store_true")
-    st=sub.add_parser("status");st.add_argument("--url",required=True);st.add_argument("--token")
+    w.add_argument("--benchmark-steps",type=int,default=8)
+    st=sub.add_parser("status", help="live dashboard (local queue by default)")
+    source=st.add_mutually_exclusive_group()
+    source.add_argument("--url", help="remote coordinator URL")
+    source.add_argument("--dir", type=Path, help="local coordinator directory")
+    st.add_argument("--token")
+    st.add_argument("--json", action="store_true", help="print raw status instead of the dashboard")
+    st.add_argument("--no-color", action="store_true")
     st.add_argument("--watch",type=int,default=0);st.add_argument("--summary",action="store_true")
     a=p.parse_args()
     if a.command=="serve":
         if a.lease<30 or a.attempts<1:p.error("lease >=30 seconds and attempts >=1")
-        if a.smoke and (a.dir==str(ROOT/".cache/final_coordinator") or a.diagnostics):
+        if a.smoke and (a.dir==str(ROOT/".cache/final_coordinator") or a.diagnostics or a.extra):
             p.error("--smoke requires a separate --dir and cannot use --diagnostics")
+        if a.prompt_token:
+            from getpass import getpass
+            a.token=getpass("Existing coordinator token: ").strip()
+            if not a.token:p.error("missing existing token")
         serve(a)
     elif a.command=="worker":
         if min(a.threads,a.max_workers,a.benchmark_steps)<1:p.error("positive worker settings required")
         worker(a)
-    else:status(a)
+    else:
+        if a.watch<0:p.error("--watch must be nonnegative")
+        status(a)
 
 
 if __name__=="__main__":main()
