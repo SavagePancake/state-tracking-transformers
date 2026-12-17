@@ -34,10 +34,11 @@ class RMSNorm(nn.Module):
 
 
 class MLP(nn.Module):
-    def __init__(self, d, mult=4):
+    def __init__(self, d, mult=4, d_ff=None):
         super().__init__()
-        self.fc1 = nn.Linear(d, mult * d)
-        self.fc2 = nn.Linear(mult * d, d)
+        h = d_ff or mult * d                       # d_ff: feed-forward width, for matching sizes
+        self.fc1 = nn.Linear(d, h)
+        self.fc2 = nn.Linear(h, d)
 
     def forward(self, x):
         return self.fc2(F.gelu(self.fc1(x)))
@@ -368,6 +369,8 @@ class PointerStack(nn.Module):
 
     def forward(self, x, s, mode=None):
         mode = mode or self.mode
+        if mode == "hard" and not torch.is_grad_enabled():
+            return self.hard_inference(x, s)
         B, T, _ = x.shape
         U = self.u(torch.cat([x, s], -1))                          # (B, T, d_stack)
         eye = torch.eye(T, device=x.device, dtype=x.dtype)
@@ -399,6 +402,36 @@ class PointerStack(nn.Module):
         self.last_actions = torch.stack(acts, 1).detach()
         return R, M
 
+    @torch.no_grad()
+    def hard_inference(self, x, s):
+        """Exact discrete evaluation with integer predecessor pointers.
+        Avoids the cubic dense predecessor calculation; membership/attention
+        still require quadratic storage. No training gradients are changed."""
+        B, T, _ = x.shape
+        U = self.u(torch.cat([x, s], -1))
+        rows = torch.arange(B, device=x.device)
+        top = torch.zeros(B, dtype=torch.long, device=x.device)
+        parents = torch.zeros(B, T, dtype=torch.long, device=x.device)
+        membership = x.new_zeros(B, T)
+        membership[:, 0] = 1
+        M = x.new_zeros(B, T, T)
+        M[:, 0] = membership
+        R = [U[:, 0]]
+        acts = [x.new_zeros(B, 3)]
+        for t in range(1, T):
+            logits = self.ctrl(torch.cat([x[:, t], s[:, t], R[-1]], -1))
+            action = logits.argmax(-1)
+            push, pop = action == 0, action == 1
+            parents[:, t] = top
+            membership[rows, top] = torch.where(pop & (top != 0), 0., membership[rows, top])
+            membership[:, t] = push.to(x.dtype)
+            top = torch.where(push, t, torch.where(pop, parents[rows, top], top))
+            M[:, t] = membership
+            R.append(U[rows, top])
+            acts.append(F.one_hot(action, 3).to(x.dtype))
+        self.last_actions = torch.stack(acts, 1)
+        return torch.stack(R, 1), M
+
 
 # ------------------------------------------------------------------ blocks
 class Block(nn.Module):
@@ -410,7 +443,7 @@ class Block(nn.Module):
     'deltanet' / 'deltaproduct' are the transformer block with attention replaced by
     DeltaNetMixer / DeltaProductMixer."""
 
-    def __init__(self, d, n_heads, kind, n_state=16, n_hh=4, d_stack=32, stack_mode="soft"):
+    def __init__(self, d, n_heads, kind, n_state=16, n_hh=4, d_stack=32, stack_mode="soft", d_ff=None):
         super().__init__()
         self.kind = kind
         self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
@@ -430,7 +463,7 @@ class Block(nn.Module):
             self.mix = DeltaProductMixer(d, n_heads)                # replaces attention
         else:
             self.attn = CausalAttention(d_in, d, n_heads)
-        self.mlp = MLP(d)
+        self.mlp = MLP(d, d_ff=d_ff)
 
     def forward(self, x, stack_mode=None):
         h = self.ln1(x)
@@ -460,7 +493,10 @@ class SeqModel(nn.Module):
     def __init__(self, vocab, n_out, kind="base", d=64, n_heads=4, n_layers=2, **kw):
         super().__init__()
         self.emb = nn.Embedding(vocab, d)
-        self.blocks = nn.ModuleList([Block(d, n_heads, kind, **kw) for _ in range(n_layers)])
+        # DP then attention, alternating for any number of layers.
+        kinds = (["deltaproduct" if i % 2 == 0 else "base" for i in range(n_layers)]
+                 if kind == "hybrid" else [kind] * n_layers)
+        self.blocks = nn.ModuleList([Block(d, n_heads, k, **kw) for k in kinds])
         self.ln = nn.LayerNorm(d)
         self.head = nn.Linear(d, n_out)
 
@@ -510,14 +546,16 @@ class FieldEmbedding(nn.Module):
         return out
 
 
-def build_model(kind, vocab, n_out, d=64, n_layers=2, fields=None, **kw):
+def build_model(kind, vocab, n_out, d=64, n_layers=2, fields=None, hidden=88, d_ff=None, **kw):
     """kind: 'base' (Transformer), 'state' (State-Tracking Transformer), 'stack',
     'rnn' (the same recurrence without attention), 'deltanet', 'deltaproduct' or 'lstm'.  With `fields` (a task's
-    table of token parts) the token embedding is a FieldEmbedding."""
+    table of token parts) the token embedding is a FieldEmbedding.  `hidden` is the LSTM's
+    hidden size and `d_ff` the feed-forward width of the other models (default 4 d); both
+    are only changed to match parameter counts (code/match_params.py)."""
     if kind == "lstm":
-        model = LSTMModel(vocab, n_out, d=d, n_layers=n_layers)
+        model = LSTMModel(vocab, n_out, d=d, hidden=hidden, n_layers=n_layers)
     else:
-        model = SeqModel(vocab, n_out, kind, d=d, n_layers=n_layers, **kw)
+        model = SeqModel(vocab, n_out, kind, d=d, n_layers=n_layers, d_ff=d_ff, **kw)
     if fields is not None:
         model.emb = FieldEmbedding(fields, d)
     return model
@@ -526,7 +564,8 @@ def build_model(kind, vocab, n_out, d=64, n_layers=2, fields=None, **kw):
 ARCHS = {
     "Transformer": "base",
     "State-Tracking Transformer": "state",
-    "Stack + State Transformer": "stack",
+    "Hierarchical State-Tracking Transformer": "stack",
+    "DeltaProduct + Transformer": "hybrid",
     "Recurrence only (no attention)": "rnn",
     "DeltaNet": "deltanet",
     "DeltaProduct": "deltaproduct",

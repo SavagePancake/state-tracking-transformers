@@ -151,6 +151,13 @@ Full write-up, with per-seed ranges, the error split, the pilot, and limitations
 
 Every result file is one JSON per run. It holds the settings, the training curve, the test accuracy at each length, and, for the notebook game, accuracy at every stream position and the error split.
 
+## Final report: six-computer experiment runner
+
+The parameter-matched final suite adds HSTT, alternating DeltaProduct + Transformer,
+Nested Return, and Nested Notebook, and reuses the uploaded matched baseline
+results. See [the six-machine setup, priority queues, live results and resume
+instructions](code/FINAL_EXPERIMENTS.md).
+
 ## 5. Run it yourself
 
 Everything runs on a CPU. Run commands from the top folder.
