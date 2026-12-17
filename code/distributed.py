@@ -7,6 +7,7 @@ machines naturally claim more jobs. No shared filesystem or Git writes needed.
 import argparse
 import concurrent.futures
 import hmac
+import tempfile
 import hashlib
 import json
 import os
@@ -29,12 +30,30 @@ def revision():
     return subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()
 
 
+def compatible_revisions(current):
+    """Allow the pre-upgrade worker only across a scheduler-only commit."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=ROOT, text=True, capture_output=True)
+    parent = git("rev-parse", "--verify", current+"^")
+    allowed = {current}
+    if parent.returncode == 0:
+        prev = parent.stdout.strip()
+        diff = git("diff", "--name-only", prev, current)
+        old = git("rev-parse", prev+":code/distributed.py")
+        safe = {"code/distributed.py", "code/test_live_add.py", "code/FINAL_EXPERIMENTS.md"}
+        if (diff.returncode == 0 and set(diff.stdout.splitlines()) <= safe
+                and old.stdout.strip() == "56950c56006e4e0157f1bc3ae6fb62cd3436ad36"):
+            allowed.add(prev)
+    return allowed
+
+
 class Queue:
     def __init__(self, path, manifest, lease=900, attempts=3, retry=False, extras=None):
         self.root=Path(path);self.root.mkdir(parents=True,exist_ok=True)
         (self.root/"results").mkdir(exist_ok=True)
         self.lock=threading.RLock(); self.lease=lease;self.attempts=attempts
         self.version=revision()
+        self.compatible=compatible_revisions(self.version)
         self.statefile=self.root/"queue.json"
         if self.statefile.exists():
             self.state=json.loads(self.statefile.read_text())
@@ -66,6 +85,30 @@ class Queue:
 
     def save(self):atomic_json(self.statefile,self.state)
 
+    def add(self, specs):
+        """Validate the full batch and persist before publishing it to workers."""
+        with self.lock:
+            if not isinstance(specs, list) or not specs:
+                raise ValueError("expected a nonempty JSON list of jobs")
+            manifest = extend(self.manifest, specs)
+            new = manifest[len(self.manifest):]
+            if new:
+                records = self.state["jobs"].copy()
+                for job in new:
+                    uid = job["id"]
+                    if uid in records or (self.root/"results"/(uid+".json")).exists():
+                        raise ValueError(f"existing job or result for {uid}")
+                    records[uid] = {"status":"pending", "attempts":0}
+                order = sorted(manifest, key=priority)
+                state = dict(self.state, manifest=manifest, jobs=records,
+                             order=[j["id"] for j in order])
+                atomic_json(self.statefile, state)
+                self.state, self.manifest, self.order = state, manifest, order
+                self.by_id = {j["id"]:j for j in manifest}
+                reports(self.root, manifest)
+            return {"added":len(new), "skipped":len(specs)-len(new),
+                    "total":len(manifest), "ids":[j["id"] for j in new]}
+
     def reap(self):
         now=time.time();changed=False
         for r in self.state["jobs"].values():
@@ -77,7 +120,7 @@ class Queue:
     def claim(self,p):
         with self.lock:
             self.reap()
-            if p["revision"]!=self.version:
+            if p["revision"] not in self.compatible:
                 raise ValueError("worker Git commit differs from coordinator; git pull/restart")
             name=p.get("name","")
             if not isinstance(name,str) or not name.strip() or not name.isprintable():
@@ -160,6 +203,26 @@ class Queue:
             return snapshot(self.state)
 
 
+def submit(a):
+    # Only the coordinator user has this local capability. Worker tokens stay separate.
+    specs = json.loads(a.file.read_text())
+    try:
+        info = json.loads((a.dir/"submit.json").read_text())
+    except FileNotFoundError:
+        raise ValueError("start the updated coordinator first or check --dir") from None
+    req = urllib.request.Request(info["url"]+"/add", data=json.dumps(specs).encode(),
+             headers={"Authorization":"Bearer "+info["key"],"Content-Type":"application/json"})
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=30) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"submission rejected ({exc.code}): {exc.read().decode()}") from exc
+    print(f"Added {result['added']}, skipped {result['skipped']}, total {result['total']}")
+    for uid in result["ids"]:
+        print("  "+uid)
+
+
 def serve(a):
     manifest=jobs(a.diagnostics)
     if a.smoke:
@@ -173,9 +236,11 @@ def serve(a):
             json.loads(a.extra.read_text()) if a.extra else None)
     token=a.token or os.environ.get("STT_TOKEN") or secrets.token_urlsafe(24)
     if len(token)<16:raise ValueError("use a random token of at least 16 characters")
+    submit_key=secrets.token_urlsafe(32)
     class Handler(BaseHTTPRequestHandler):
         def auth(self):
-            return hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+token)
+            key = submit_key if self.path == "/add" else token
+            return hmac.compare_digest(self.headers.get("Authorization",""),"Bearer "+key)
         def send_json(self,status,value):
             b=json.dumps(value,allow_nan=False).encode()
             self.send_response(status);self.send_header("Content-Type","application/json")
@@ -193,18 +258,30 @@ def serve(a):
                 n=int(self.headers.get("Content-Length","0"))
                 if not 0<n<=32*1024*1024:raise ValueError("invalid request size")
                 p=json.loads(self.rfile.read(n))
-                method={"/claim":q.claim,"/heartbeat":q.heartbeat,"/finish":q.finish}.get(self.path)
+                method={"/claim":q.claim,"/heartbeat":q.heartbeat,"/finish":q.finish,"/add":q.add}.get(self.path)
                 if method is None:return self.send_json(404,{"error":"not found"})
-                return self.send_json(200,method(p))
+                result=method(p)
+                if self.path=="/claim" and a.keep_workers and result.get("finished"):
+                    result["finished"]=False
+                return self.send_json(200,result)
             except (ValueError,KeyError,TypeError) as exc:return self.send_json(400,{"error":str(exc)})
         def log_message(self,*args):pass
     print(f"Coordinator {a.host}:{a.port}, commit {q.version[:10]}",flush=True)
     if not (a.token or os.environ.get("STT_TOKEN")):print(f"Generated session token (keep private): {token}",flush=True)
     print("Results:",q.root,"\n",q.status()["counts"],flush=True)
     server=ThreadingHTTPServer((a.host,a.port),Handler)
-    try:server.serve_forever()
+    endpoint=q.root/"submit.json"
+    host,port=server.server_address
+    if host=="0.0.0.0":host="127.0.0.1"
+    try:
+        with tempfile.NamedTemporaryFile(mode="w",dir=q.root,delete=False) as f:
+            json.dump({"url":f"http://{host}:{port}", "key":submit_key}, f)
+        Path(f.name).replace(endpoint)
+        server.serve_forever()
     except KeyboardInterrupt:pass
-    finally:server.server_close()
+    finally:
+        server.server_close()
+        endpoint.unlink(missing_ok=True)
 
 
 def request(a,path,payload=None):
@@ -394,6 +471,10 @@ def main():
     s.add_argument("--port",type=int,default=8765);s.add_argument("--token");s.add_argument("--diagnostics",action="store_true")
     s.add_argument("--lease",type=int,default=900);s.add_argument("--attempts",type=int,default=3)
     s.add_argument("--retry-failed",action="store_true")
+    s.add_argument("--keep-workers",action="store_true",help="keep workers polling when the queue empties")
+    add=sub.add_parser("add", help="submit extra runs on the coordinator computer")
+    add.add_argument("--file",type=Path,required=True)
+    add.add_argument("--dir",type=Path,default=ROOT/".cache/final_coordinator")
     s.add_argument("--extra",type=Path,help="append matched runs from a JSON list on startup")
     s.add_argument("--smoke",action="store_true",help="six tiny test jobs; requires separate --dir")
     w=sub.add_parser("worker")
@@ -420,6 +501,9 @@ def main():
             a.token=getpass("Existing coordinator token: ").strip()
             if not a.token:p.error("missing existing token")
         serve(a)
+    elif a.command=="add":
+        try:submit(a)
+        except (OSError, ValueError) as exc:p.error(str(exc))
     elif a.command=="worker":
         if min(a.threads,a.max_workers,a.benchmark_steps)<1:p.error("positive worker settings required")
         worker(a)

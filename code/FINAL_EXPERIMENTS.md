@@ -75,7 +75,19 @@ new CLI. Use the same revision everywhere when committing the upgrade later.
 
 ### Optional additions
 
-Pass `--extra extra.json` when starting or restarting the coordinator.
+In another terminal on the coordinator computer, from the repository root,
+run `python3 code/distributed.py add --file extra.json` while the server runs.
+For a custom queue directory, pass the same `--dir` to both commands. The
+server writes a private submission key to `submit.json` in that directory.
+Do not share it. The ordinary worker token cannot submit jobs.
+
+Install the update with one coordinator restart. Add `--keep-workers` to
+`serve` to let connected workers wait for future batches even after all jobs
+finish. Stop idle workers manually with Ctrl+C when the project is done.
+Without this option workers still exit when the queue drains. Relaunch
+workers that already exited using their usual command.
+
+The old `serve --extra extra.json` startup option remains available.
 Here is a file that would add a single run if supplied.
 
 ```json
@@ -87,7 +99,10 @@ notebook, nested_return and nested_notebook. Architecture IDs are base,
 lstm, deltaproduct, hybrid, state and stack. Notebook sizes default to 3×16.
 New runs inherit the matched training protocol. Repeating an identical
 addition is safe, omitting the file preserves it, and conflicting IDs are
-rejected. Additions only take effect at startup. New model or task code
+rejected. Validation covers the entire file before adding any jobs. Jobs
+already running continue. Pending jobs follow global priority, with new jobs
+last among ties. If submission times out, retry the same file safely.
+New model or task code
 requires deploying compatible training code to all workers.
 
 ### Task details
@@ -121,7 +136,9 @@ requires deploying compatible training code to all workers.
 
 ## 1. Set up on all computers
 
-Use the **same Git commit** on every machine (the coordinator rejects mismatches).
+Use the **same Git commit** on every machine. This upgrade also accepts
+the previous shared-priority worker commit if it is the direct parent and
+only the scheduler, its documentation and its live-add test changed.
 On each computer, in a terminal:
 
 ```sh
