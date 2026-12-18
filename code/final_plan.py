@@ -67,6 +67,29 @@ def priority(job):
     return job["priority"] + (7 if job["group"] == "scaling" else 0)
 
 
+def study_specs(suite, pilot=False):
+    names = {"language":["shakespeare"], "sizes":["notebook250","notebook500"],
+             "both":["shakespeare","notebook250","notebook500"]}[suite]
+    return [dict(study=name,seed=seed,arch=arch) for seed in range(1 if pilot else 3)
+            for name in names for arch in ARCHS]
+
+
+def study_job(spec):
+    name, seed, arch = spec["study"],spec.get("seed"),spec.get("arch")
+    targets = {"shakespeare":120000,"notebook250":250000,"notebook500":500000}
+    if (set(spec)!={"study","seed","arch"} or name not in targets or arch not in ARCHS
+            or type(seed) is not int or seed not in range(3)):
+        raise ValueError("invalid study, seed or architecture")
+    lm = name=="shakespeare"
+    setting_name = "tiny_shakespeare_char64" if lm else f"notebook_m16_{targets[name]//1000}k"
+    return dict(id=f"{setting_name}_{arch}_s{seed}_v2",task="shakespeare" if lm else "notebook",
+                setting=setting_name, arch=arch, seed=seed, group="extra", suite="study-v2",
+                kind="language" if lm else "size", target_params=targets[name],
+                priority=13+seed*3+list(targets).index(name),steps=3000,
+                batch=32 if lm else 64, train_len=64 if lm else 32, n_eval=512,
+                n=3,m=16,V=8,depth=8,heavy=arch=="stack")
+
+
 def extend(manifest, specs):
     """Append new matched runs only. IDs and settings are derived, never supplied."""
     result = list(manifest)
@@ -76,6 +99,14 @@ def extend(manifest, specs):
     if not isinstance(specs, list):
         raise ValueError("extra runs must be a JSON list")
     for spec in specs:
+        if isinstance(spec,dict) and "study" in spec:
+            j = study_job(spec)
+            if j["id"] not in existing:
+                result.append(j)
+                existing[j["id"]] = j
+            elif existing[j["id"]] != j:
+                raise ValueError("conflicting study configuration")
+            continue
         if not isinstance(spec, dict) or set(spec) - {"task","arch","seed","n","m","priority"}:
             raise ValueError("invalid extra job fields")
         task, arch = spec.get("task"), spec.get("arch")
@@ -144,13 +175,21 @@ def reports(root,manifest):
     Baseline CSV values are already fractions, not percentages."""
     root=Path(root)
     rows=[]
+    language=[]
     for r in baseline_rows():
         rows.append({**r,"source":"matched baseline","mode":"primary","kind":"main","group":"core",
                      "priority":0,"id":f"{r['setting']}_{r['arch']}_s{r['seed']}_baseline"})
     for j in manifest:
         path=root/"results"/(j["id"]+".json")
         if not path.exists():continue
-        r=json.loads(path.read_text());rows.append(result_row(r))
+        r=json.loads(path.read_text())
+        if j["kind"]=="language":
+            val,test=r["eval"]["validation"],r["eval"]["test"]
+            language.append(dict(arch=j["arch"],seed=j["seed"],params=r["n_params"],
+                device=r["env"]["device"],val_ppl=val["perplexity"],test_ppl=test["perplexity"],
+                test_bpc=test["bits_per_char"],characters=test["scored_tokens"]))
+            continue
+        rows.append(result_row(r))
         if r.get("eval_hard"):rows.append(result_row(r,"hard"))
     fields=["id","group","priority","kind","setting","arch","mode","seed","n_params","longest","acc_train_len",
             "acc_beyond","last_acc","train_time_min","source"]
@@ -187,6 +226,29 @@ def reports(root,manifest):
         st=r["setting"]+(" ("+r["kind"]+")" if r["kind"]!="main" else "")
         target=len(planned[r["setting"],r["arch"],r["kind"]])
         lines.append(f"| {st} | {NAMES[r['arch']]} | {r['mode']} | {r['seeds']}/{target} | {r['longest']} | {pct(r['acc_train_len'])} | {pct(r['acc_beyond'])} | {pct(r['last_acc'])} |")
+    if any(j["kind"]=="size" for j in manifest):
+        lines.extend(["","## Notebook · 3 notebooks, 16 keys · beyond training length","",
+                      "| Model | Original (~120k) | 250k | 500k |","|---|---:|---:|---:|"])
+        for arch in ARCHS:
+            values=[]
+            for setting_name in ("notebook_m16","notebook_m16_250k","notebook_m16_500k"):
+                row=next((r for r in summaries if r["setting"]==setting_name and r["arch"]==arch
+                          and r["mode"]=="primary" and r["kind"] in ("main","size")),None)
+                values.append(f"{pct(row['acc_beyond'])} ({row['seeds']} seeds)" if row else "—")
+            lines.append("| "+NAMES[arch]+" | "+" | ".join(values)+" |")
+    if language:
+        atomic_csv(root/"language.csv",language,list(language[0]))
+        lines.extend(["","## Tiny Shakespeare · character prediction (lower is better)","",
+                      "| Model | Seeds | Validation PPL | Test PPL | Test SD | Bits/char |",
+                      "|---|---:|---:|---:|---:|---:|"])
+        for arch in ARCHS:
+            group=[row for row in language if row["arch"]==arch]
+            if not group:continue
+            test=[row["test_ppl"] for row in group]
+            sd=f"{statistics.stdev(test):.3f}" if len(test)>1 else "—"
+            val=statistics.mean(row["val_ppl"] for row in group)
+            bpc=statistics.mean(row["test_bpc"] for row in group)
+            lines.append(f"| {NAMES[arch]} | {len(group)} | {val:.3f} | {statistics.mean(test):.3f} | {sd} | {bpc:.3f} |")
     atomic_text(root/"summary.md","\n".join(lines)+"\n")
 
 

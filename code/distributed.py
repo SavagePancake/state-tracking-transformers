@@ -1,4 +1,4 @@
-"""Shared priority scheduler for the final-suite CPU experiments.
+"""Shared priority scheduler for the final-suite experiments.
 
 Run a coordinator on a trusted LAN/Tailscale connection; the workers claim
 priority-ordered jobs, heartbeat, and upload results as they finish. Faster
@@ -22,7 +22,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from final_plan import ROOT, jobs, reports, atomic_json, extend, priority
+from final_plan import ROOT, jobs, reports, atomic_json, extend, priority, study_specs
 from stt_dashboard import monitor, snapshot
 
 
@@ -31,7 +31,7 @@ def revision():
 
 
 def compatible_revisions(current):
-    """Allow the pre-upgrade worker only across a scheduler-only commit."""
+    """Recognize a previous protocol for legacy jobs only."""
     def git(*args):
         return subprocess.run(["git", *args], cwd=ROOT, text=True, capture_output=True)
     parent = git("rev-parse", "--verify", current+"^")
@@ -43,6 +43,9 @@ def compatible_revisions(current):
         safe = {"code/distributed.py", "code/test_live_add.py", "code/FINAL_EXPERIMENTS.md"}
         if (diff.returncode == 0 and set(diff.stdout.splitlines()) <= safe
                 and old.stdout.strip() == "56950c56006e4e0157f1bc3ae6fb62cd3436ad36"):
+            allowed.add(prev)
+        # Workers on the immediately preceding live-add release can finish v1.
+        if old.stdout.strip()=="02eab2e18ff5fb2d93e2218035f67a8a197b01b0":
             allowed.add(prev)
     return allowed
 
@@ -139,7 +142,9 @@ class Queue:
                     if name in machines and machines[name].get("client_id")!=p.get("client_id"):
                         raise ValueError("name taken, choose a different --name")
             machines[name]=dict(p,name=name,display=p.get("display",p["name"]),seen=time.time())
-            pending=[j for j in self.order if self.state["jobs"][j["id"]]["status"]=="pending"]
+            capable=p.get("study_v2") and p["revision"]==self.version
+            pending=[j for j in self.order if self.state["jobs"][j["id"]]["status"]=="pending"
+                     and (capable or j["suite"]!="study-v2")]
             if pending:
                 j=pending[0];r=self.state["jobs"][j["id"]]
                 claim=secrets.token_hex(16)
@@ -181,6 +186,14 @@ class Queue:
                 x=p["result"]
                 if x.get("job")!=j or not x.get("eval") or abs(x["n_params"]-x["target_params"])>.01*x["target_params"]:
                     raise ValueError("invalid or incompatible result")
+                if j.get("target_params") and x["target_params"]!=j["target_params"]:
+                    raise ValueError("wrong study parameter target")
+                if j["kind"]=="language":
+                    for split in ("validation","test"):
+                        score=x["eval"][split]
+                        if not (score["perplexity"]>=1 and score["bits_per_char"]>=0 and score["scored_tokens"]>0):
+                            raise ValueError("invalid character metrics")
+                    if "device" not in x["env"]:raise ValueError("missing device")
                 atomic_json(self.root/"results"/(j["id"]+".json"),x)
                 r.update(status="done",finished=time.time(),progress={"phase":"done"})
                 # Result is persisted before marking completion; startup repairs
@@ -205,7 +218,7 @@ class Queue:
 
 def submit(a):
     # Only the coordinator user has this local capability. Worker tokens stay separate.
-    specs = json.loads(a.file.read_text())
+    specs = study_specs(a.suite,a.pilot) if a.suite else json.loads(a.file.read_text())
     try:
         info = json.loads((a.dir/"submit.json").read_text())
     except FileNotFoundError:
@@ -319,8 +332,9 @@ def memory_gib():
     except Exception:return 0
 
 
-def subprocess_cmd(jobfile,out,threads=1,microbatch=None,benchmark=0):
+def subprocess_cmd(jobfile,out,threads=1,microbatch=None,benchmark=0,device="cpu"):
     cmd=[sys.executable,str(ROOT/"code/final_train.py"),"--job",str(jobfile),"--out",str(out),"--threads",str(threads)]
+    cmd+=["--device",device]
     if microbatch:cmd+=["--microbatch",str(microbatch)]
     if benchmark:cmd+=["--benchmark-steps",str(benchmark)]
     return cmd
@@ -372,14 +386,19 @@ def worker(a):
     root=base/("worker_"+hashlib.sha256(client.encode()).hexdigest()[:16])
     root.mkdir(parents=True,exist_ok=True)
     ram=memory_gib()
+    from final_train import resolve_device
+    device=resolve_device(a.device)
     if a.workers=="auto":
-        n,speed=calibrate(a,root,ram)
+        if device=="cpu":
+            n,speed=calibrate(a,root,ram)
+        else:
+            n,speed=1,None
     else:
         n=int(a.workers);speed=None
         if n<1:raise ValueError("workers must be positive")
-    profile={"host":host,"client_id":client,"name":label,"revision":revision(),"workers":n,
+    profile={"device":device,"study_v2":True,"host":host,"client_id":client,"name":label,"revision":revision(),"workers":n,
              "ram_gib":ram,"steps_per_second":speed,"machine_type":platform.machine()}
-    print(f"{label}: {n} worker(s), RAM {ram:.1f} GiB",flush=True)
+    print(f"{label}: {n} worker(s), {device}, RAM {ram:.1f} GiB",flush=True)
     stop=threading.Event()
     def slot(i):
         while not stop.is_set():
@@ -405,7 +424,7 @@ def worker(a):
                     share=ram/n if ram else 2.
                     microbatch=64 if share>=3.5 else 32 if share>=2.5 else 16 if share>=1.5 else 8
                 with (d/"train.log").open("a") as f:
-                    proc=subprocess.Popen(subprocess_cmd(jf,d,a.threads,microbatch),cwd=ROOT,stdout=f,stderr=subprocess.STDOUT)
+                    proc=subprocess.Popen(subprocess_cmd(jf,d,a.threads,microbatch,device=a.device),cwd=ROOT,stdout=f,stderr=subprocess.STDOUT)
                     next_beat=0
                     while proc.poll() is None:
                         if stop.is_set():
@@ -473,11 +492,15 @@ def main():
     s.add_argument("--retry-failed",action="store_true")
     s.add_argument("--keep-workers",action="store_true",help="keep workers polling when the queue empties")
     add=sub.add_parser("add", help="submit extra runs on the coordinator computer")
-    add.add_argument("--file",type=Path,required=True)
+    source=add.add_mutually_exclusive_group(required=True)
+    source.add_argument("--file",type=Path)
+    source.add_argument("--suite",choices=["language","sizes","both"])
+    add.add_argument("--pilot",action="store_true",help="submit seed 0 only")
     add.add_argument("--dir",type=Path,default=ROOT/".cache/final_coordinator")
     s.add_argument("--extra",type=Path,help="append matched runs from a JSON list on startup")
     s.add_argument("--smoke",action="store_true",help="six tiny test jobs; requires separate --dir")
     w=sub.add_parser("worker")
+    w.add_argument("--device",choices=["auto","cuda","mps","cpu"],default="auto")
     w.add_argument("--name",help="leaderboard name (defaults to hostname)");w.add_argument("--url",required=True)
     w.add_argument("--token");w.add_argument("--dir",default=str(ROOT/".cache/final_workers"))
     w.add_argument("--workers",default="auto");w.add_argument("--max-workers",type=int,default=4)
@@ -502,6 +525,7 @@ def main():
             if not a.token:p.error("missing existing token")
         serve(a)
     elif a.command=="add":
+        if a.pilot and not a.suite:p.error("--pilot requires --suite")
         try:submit(a)
         except (OSError, ValueError) as exc:p.error(str(exc))
     elif a.command=="worker":

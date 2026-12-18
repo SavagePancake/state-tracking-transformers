@@ -105,6 +105,63 @@ last among ties. If submission times out, retry the same file safely.
 New model or task code
 requires deploying compatible training code to all workers.
 
+### Optional language and model-size studies
+
+After updating the code, restart the coordinator once with the existing
+directory, diagnostics settings, address and token. Include `--keep-workers`.
+The immediate parent live-add release can finish original jobs. Only updated
+workers receive study jobs. Keep the same worker commands and update at least
+one machine, ideally all. If every worker is old the new jobs wait.
+
+From the coordinator repo root, choose a command. Pilot means seed zero only.
+Submitting the full set after a pilot skips every job already in the manifest.
+
+```sh
+python3 code/distributed.py add --suite both --pilot
+python3 code/distributed.py add --suite language
+python3 code/distributed.py add --suite sizes
+python3 code/distributed.py add --suite both
+```
+
+The six models and seeds 0–2 produce 18 language and 36 size runs (54 total).
+Default global priorities 13–21 follow the original suite. Each seed runs
+language, 250k, then 500k. Existing jobs and old results retain their IDs.
+All new jobs use two layers, matched trainable parameters within 1%, AdamW,
+3000 updates, learning rate 0.001, 200 warmup steps, then cosine decay.
+
+**Language.** Each worker fetches [Tiny Shakespeare](https://github.com/karpathy/char-rnn/tree/master/data/tinyshakespeare)
+on first use. Run `python3 code/language.py` to prefetch and check the SHA-256
+in advance. For offline workers copy the verified .cache/tinyshakespeare.txt.
+Split the text contiguously 90/5/5 percent into training, validation and test.
+Use the shared 65-character alphabet. Each batch samples 32 training windows
+with replacement, each predicting the next 64 characters. All models receive
+sinusoidal position signals here only. HSTT uses soft inference. Target 120k
+parameters. Score the final checkpoint on disjoint target blocks of up to 64
+characters, resetting context for each block and scoring all transitions within
+each split once. Character PPL = exp(total negative log likelihood / character
+count). The live summary gives the arithmetic mean and sample SD of seed PPLs.
+See language.csv for per-seed validation/test PPL, bits per character and device.
+Compare only under this tokenization and context protocol. This measures local
+text prediction, not general reasoning or instruction following.
+
+**Size.** Compare the original Notebook 3×16 rows (~123k, including existing
+hybrid and HSTT results as available) with two larger widths, 250k and 500k.
+The larger models use the same 64 sequences per update, 32 training operations
+and 512 evaluation examples per length (32, 64, 128 and 256). The comparison
+uses scored accuracy at positions 33–256 in the 256-operation test. Equal
+training data budgets imply unequal compute. Recurrent state size, stack read
+width and layer count stay fixed. See summary.md for side-by-side accuracy and
+runs.csv for the underlying size runs. Language has its own CSV.
+
+**Devices.** Worker `--device auto` chooses CUDA, Apple MPS, then CPU according
+to what the installed PyTorch build exposes. An automatic accelerator runtime
+error triggers a CPU retry using the latest local checkpoint. Explicit
+`--device cpu`, `--device cuda` or `--device mps` pins the backend. The
+automatic worker count is one for GPUs to limit contention. CPU workers
+retain calibration. Inspect the worker startup line, train.log and the result
+JSON env.device for selection, fallback and final backend. Small models can
+run faster on CPU. Use the same backend across models for timing comparisons.
+
 ### Task details
 
 - The three-notebook game is exactly the original task. Five/eight notebooks use
@@ -150,7 +207,7 @@ python -m pip install torch numpy
 ```
 
 If the repo already exists, check the revision before changing it. On Windows
-activate with `.venv\Scripts\Activate.ps1` in PowerShell. All models run on CPU
+activate with `.venv\Scripts\Activate.ps1` in PowerShell. All models can run on CPU
 with one PyTorch thread per job by default; no CUDA or MPS is required.
 
 ## 2. Start the coordinator
@@ -195,7 +252,7 @@ installation persists a random ID in its local cache. Keep that cache local
 and run one worker command per computer. A returning legacy hostname
 retains its score. Legacy workers keep their old checkpoint directories.
 
-By default each machine benchmarks 1, 2 and a RAM/CPU-capped maximum worker count
+By default each CPU worker installation benchmarks 1, 2 and a RAM/CPU-capped maximum worker count
 (up to 4) on concurrent effective-batch STT updates, then chooses the highest
 measured throughput. Increase the maximum on machines with more RAM with
 `--max-workers 8`, lengthen calibration with `--benchmark-steps 50`, or bypass

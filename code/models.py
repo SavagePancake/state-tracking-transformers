@@ -208,6 +208,8 @@ class DeltaProductMixer(DeltaNetMixer):
 
     def forward(self, x, chunk=32):                          # 32 steps = 16 tokens per chunk
         B, T, _ = x.shape
+        if x.device.type == "mps":  # Avoid backend-dependent triangular solves.
+            return self.forward_recurrent(x)
         q, k, v, beta = self.inputs(x)
         o = delta_rule_chunked(self._spread_q(q), k, v, beta, chunk)
         o = o.view(B, self.h, T, self.n_h, self.dk)[:, :, :, -1]           # after each token's last step

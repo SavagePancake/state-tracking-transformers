@@ -84,6 +84,11 @@ class LiveAddTests(unittest.TestCase):
             self.assertEqual(lease["job"]["setting"],"nested_notebook_n4_m8")
             msg = dict(id=lease["job"]["id"],claim=lease["claim"])
             self.assertTrue(request(self,"/heartbeat",msg)["accepted"])
+            out=subprocess.check_output(CLI+["add",*args,"--suite","both","--pilot"],text=True)
+            self.assertIn("Added 18,",out)
+            self.assertIsNone(request(self,"/claim",profile)["job"])
+            job=request(self,"/claim",dict(profile,study_v2=True))["job"]
+            self.assertEqual(job["task"],"shakespeare")
         finally:
             proc.terminate()
             proc.wait(timeout=5)

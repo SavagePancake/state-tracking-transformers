@@ -15,6 +15,18 @@ import torch.nn.functional as F
 from final_tasks import make_task, NotebookControl
 from models import build_model, set_scan
 from tasks import IGNORE
+from language import Shakespeare, PositionEmbedding, score_text
+
+
+def resolve_device(requested):
+    available = {"cuda":torch.cuda.is_available(),
+                 "mps":hasattr(torch.backends,"mps") and torch.backends.mps.is_available(),
+                 "cpu":True}
+    if requested=="auto":
+        return next(k for k,v in available.items() if v)
+    if not available.get(requested):
+        raise ValueError(f"{requested} unavailable in this PyTorch installation")
+    return requested
 
 ARCHS = ("base", "lstm", "deltaproduct", "hybrid", "state", "stack")
 
@@ -36,6 +48,7 @@ def atomic_torch(path, value):
 
 
 def task_from(job, **kw):
+    if job["task"]=="shakespeare":return Shakespeare()
     params = dict(n=job.get("n",3),m=job.get("m",16),V=job.get("V",8),depth=job.get("depth",8))
     params.update(kw)
     return make_task(job["task"],**params)
@@ -58,10 +71,10 @@ def matched_width(arch, task, target=None):
     LSTM uses width 64 and nearest integer hidden size."""
     target = target or count("deltaproduct",task)
     if arch=="lstm":
-        hidden=min(range(40,200),key=lambda h:abs(count(arch,task,hidden=h)-target))
+        hidden=min(range(40,240 if target>300000 else 200),key=lambda h:abs(count(arch,task,hidden=h)-target))
         kw={"hidden":hidden}
     else:
-        d=min(range(32,129,4),key=lambda d:abs(count(arch,task,d=d)-target))
+        d=min(range(32,181 if target>300000 else 129,4),key=lambda d:abs(count(arch,task,d=d)-target))
         kw={"d":d}
         n=count(arch,task,**kw)
         if abs(n-target)>.01*target:
@@ -75,6 +88,7 @@ def matched_width(arch, task, target=None):
 
 
 def sample(task, n, length, rng):
+    if isinstance(task,Shakespeare):return task.batch(n,length,rng)
     if hasattr(task,"sample_full"):
         x,y,info=task.sample_full(n,length,rng)
     else:
@@ -110,7 +124,7 @@ def evaluate(model, task, length, n_eval, seed, bs, mode=None):
     for off in range(0,n_eval,bs):
         b=min(bs,n_eval-off)
         tok,lab,info=sample(task,b,length,rng)
-        pred=model(tok,stack_mode=mode)[:,1:].argmax(-1)
+        pred=model(tok.to(next(model.parameters()).device),stack_mode=mode)[:,1:].argmax(-1).cpu()
         mask=lab!=IGNORE
         hit=(pred==lab)&mask
         assert mask.any(1).all(), "every sequence must have a scored position"
@@ -144,7 +158,7 @@ def evaluate(model, task, length, n_eval, seed, bs, mode=None):
         if "actions" in info:
             for i,blk in enumerate(getattr(model,"blocks",[])):
                 if hasattr(blk,"stack"):
-                    p_act=blk.stack.last_actions[:,-length:].argmax(-1).numpy()
+                    p_act=blk.stack.last_actions[:,-length:].argmax(-1).cpu().numpy()
                     a=stack_actions.setdefault(str(i),[0,0])
                     a[0]+=int((p_act==info["actions"]).sum());a[1]+=p_act.size
     out={"token_acc":correct/total,"last_acc":last_correct/n_eval,"sequence_acc":all_correct/n_eval,
@@ -162,10 +176,13 @@ def evaluate(model, task, length, n_eval, seed, bs, mode=None):
 def training_step(model, task, opt, length, batch, microbatch, rng):
     tok,lab,_=sample(task,batch,length,rng)
     denom=int((lab!=IGNORE).sum())
+    device=next(model.parameters()).device
+    tok,lab=tok.to(device),lab.to(device)
     opt.zero_grad(set_to_none=True)
     loss_value=0.
     for start in range(0,batch,microbatch):
-        logits=model(tok[start:start+microbatch])[:,1:]
+        logits=model(tok[start:start+microbatch])
+        if not isinstance(task,Shakespeare):logits=logits[:,1:]
         loss=F.cross_entropy(logits.reshape(-1,task.n_out),lab[start:start+microbatch].reshape(-1),
                              ignore_index=IGNORE,reduction="sum")/denom
         loss.backward()
@@ -175,20 +192,24 @@ def training_step(model, task, opt, length, batch, microbatch, rng):
     return loss_value
 
 
-def train(job, out, threads=1, microbatch=None, benchmark_steps=0, weights=None):
+def train(job, out, threads=1, microbatch=None, benchmark_steps=0, weights=None, device="cpu"):
+    device=resolve_device(device)
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
     torch.set_num_threads(threads)
     torch.manual_seed(job["seed"])
     rng=np.random.default_rng(job["seed"])
     set_scan("factored")
     task=task_from(job)
-    kw,n_params,target=matched_width(job["arch"],task)
+    kw,n_params,target=matched_width(job["arch"],task,job.get("target_params"))
     # Width search instantiates disposable models; do not consume the actual
     # initialization random stream (same seed semantics as original runs).
     torch.manual_seed(job["seed"])
     stack_mode=job.get("stack_mode","soft")
     model=make_model(job["arch"],task,**kw,stack_mode=stack_mode)
     batch=job.get("batch",64);steps=job.get("steps",3000);L=job.get("train_len",32)
+    lm=isinstance(task,Shakespeare)
+    if lm:model.emb=PositionEmbedding(model.emb,L)
+    model.to(device)
     if microbatch is None:
         # Keep effective batch and the objective identical. Cap the stack's
         # dense differentiable predecessor graph via gradient accumulation.
@@ -233,7 +254,7 @@ def train(job, out, threads=1, microbatch=None, benchmark_steps=0, weights=None)
     for step in range(start+1,steps+1):
         loss=training_step(model,task,opt,L,batch,microbatch,rng);sched.step()
         if step==1 or step%250==0 or step==steps:
-            score=evaluate(model,task,L,min(256,job.get("n_eval",512)),10000+step,eval_batch(job,L,stack_mode),
+            score=score_text(model,task.val[:4097],L,32) if lm else evaluate(model,task,L,min(256,job.get("n_eval",512)),10000+step,eval_batch(job,L,stack_mode),
                            mode=stack_mode if job["arch"]=="stack" else None)
             log.append({"step":step,"loss":loss,"acc":score["token_acc"],"time":elapsed+time.monotonic()-t0})
             print(f"{job['id']} step {step}/{steps}: {score['token_acc']:.4f}",flush=True)
@@ -244,6 +265,10 @@ def train(job, out, threads=1, microbatch=None, benchmark_steps=0, weights=None)
     lengths=job.get("eval_lens",[32,64,128,256] if "notebook" in job["task"] or job["task"]=="nested_return" else [32,64,128])
     modes=["soft","hard"] if job["arch"]=="stack" else [None]
     results={};hard={}; depth_results={}
+    if lm:
+        atomic_json(progress,{"phase":"eval","step":steps,"steps":steps})
+        results={"validation":score_text(model,task.val,L,32),"test":score_text(model,task.test,L,32)}
+        modes=[]
     for mode in modes:
         for length in lengths:
             atomic_json(progress,{"phase":"eval","length":length,"mode":mode,"step":steps,"steps":steps})
@@ -275,7 +300,7 @@ def train(job, out, threads=1, microbatch=None, benchmark_steps=0, weights=None)
             "train_log":log,"eval":results,"eval_hard":hard,"depth_eval":depth_results,
             "depth_eval_mode":"hard" if job["arch"]=="stack" else "default","state_diagnostics":controls,
             "train_time_s":train_seconds,"total_time_s":elapsed+time.monotonic()-t0,
-            "effective_batch":batch,"microbatch":microbatch,"env":{"host":platform.node(),"cpu":platform.machine(),
+            "effective_batch":batch,"microbatch":microbatch,"env":{"device":device,"host":platform.node(),"cpu":platform.machine(),
             "torch":str(torch.__version__),"threads":threads,"python":platform.python_version()}}
     atomic_json(result,output)
     atomic_json(progress,{"phase":"done","step":steps,"steps":steps})
@@ -287,11 +312,19 @@ def main():
     p.add_argument("--job",required=True,type=Path);p.add_argument("--out",required=True,type=Path)
     p.add_argument("--threads",type=int,default=1);p.add_argument("--microbatch",type=int)
     p.add_argument("--benchmark-steps",type=int,default=0)
+    p.add_argument("--device",choices=["auto","cpu","cuda","mps"],default="auto")
     p.add_argument("--weights",help="trusted matched model state_dict; evaluate without training")
     a=p.parse_args()
     if a.threads<1 or (a.microbatch is not None and a.microbatch<1):p.error("positive thread and microbatch counts required")
     job=json.loads(a.job.read_text())
-    result=train(job,a.out,a.threads,a.microbatch,a.benchmark_steps,a.weights)
+    device=resolve_device(a.device)
+    print("Training device:",device,flush=True)
+    try:
+        result=train(job,a.out,a.threads,a.microbatch,a.benchmark_steps,a.weights,device)
+    except (RuntimeError,NotImplementedError) as exc:
+        if a.device!="auto" or device=="cpu":raise
+        print(f"{device} failed: {exc}. Resuming on CPU.",flush=True)
+        result=train(job,a.out,a.threads,a.microbatch,a.benchmark_steps,a.weights,"cpu")
     if a.benchmark_steps: atomic_json(a.out/"benchmark.json",result)
 
 if __name__=="__main__":main()
