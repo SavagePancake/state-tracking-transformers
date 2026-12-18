@@ -1,20 +1,23 @@
-"""Three small causal sequence models for state-tracking experiments.
+"""The six models compared in the paper (the `kind` / --arch name is in brackets).
 
-  * Transformer          - standard pre-LN causal transformer (baseline).
-  * StateTransformer     - Architecture 1: a linear recurrent state
-                           s_t = A(x_t) s_{t-1} + b(x_t) is computed in every layer and
-                           concatenated to the token before the Q/K/V projections:
-                           z_t = [x_t ; s_t],  q,k,v = W_{Q,K,V} z_t.
-  * StackStateTransformer- Architecture 2: Architecture 1 plus a pointer stack.
-                           A controller picks push / pop / no-op from [x_t ; s_t ; r_{t-1}],
-                           a pointer p_t walks a linked list P[.] over earlier tokens,
-                           r_t = u_{p_t} is read from the top of the stack and
-                           z_t = [x_t ; s_t ; r_t].  Attention scores get a bonus
-                           lambda_t * m_ti for tokens i that are currently on the stack.
+  * STT  [state]          State-Tracking Transformer. Every layer keeps a recurrent state
+                          s_t = A_t s_{t-1} + b_t, with A_t a product of 4 generalized
+                          Householder matrices, and attends from z_t = [h_t ; RMSNorm(s_t)].
+  * HSTT [stack]          Hierarchical STT: STT plus a differentiable pointer stack.
+                          A controller picks push / pop / no-op from [h_t ; s_t ; r_{t-1}],
+                          r_t is read from the top of the stack, z_t = [h_t ; s_t ; r_t],
+                          and attention scores get a bonus lambda_t * m_ti for tokens i
+                          that are currently on the stack.
+  * Transformer [base]    standard pre-LN causal Transformer.
+  * LSTM [lstm]           2-layer LSTM.
+  * DeltaProduct [deltaproduct]  attention replaced by DeltaProduct (2 delta-rule steps per token).
+  * DP + Transformer [hybrid]    alternating layers: DeltaProduct first, then attention.
 
-No positional encodings are used in any model (NoPE): the causal mask is the only
-source of order information, so all three models are compared on equal footing and
-nothing about the input format changes at longer test lengths.
+No model uses positional encodings: the causal mask is the only source of order
+information, so nothing about the input format changes at longer test lengths.
+Paper section -> code:  recurrent state -> RecurrentState;  parallel prefix scan ->
+affine_scan;  pointer stack, soft and hard -> PointerStack;  state/stack-conditioned
+attention -> Block.forward and CausalAttention(bias=...).
 """
 import math
 import torch
@@ -71,7 +74,7 @@ class CausalAttention(nn.Module):
         return self.o(y.transpose(1, 2).reshape(B, T, -1))
 
 
-# ------------------------------------------------------------------- DeltaNet
+# ------------------------------------------------------- DeltaProduct baseline
 def delta_rule_chunked(q, k, v, beta, chunk=16):
     """All outputs o_t = S_t q_t of the delta rule S_t = S_{t-1} + beta_t (v_t - S_{t-1} k_t) k_t^T,
     S_0 = 0, for q, k, v: (B, H, T, d) and beta: (B, H, T).
@@ -105,7 +108,8 @@ def delta_rule_chunked(q, k, v, beta, chunk=16):
 
 
 class DeltaNetMixer(nn.Module):
-    """DeltaNet token mixing (Yang et al. 2024), used in place of attention.
+    """DeltaNet token mixing (Yang et al. 2024). Not a model in the paper by itself: it is
+    the base class of DeltaProductMixer below, which does several of these steps per token.
 
     Each head keeps a matrix memory S (d_v x d_k) and updates it with the delta rule
         S_t = S_{t-1} (I - beta_t k_t k_t^T) + beta_t v_t k_t^T
@@ -273,13 +277,13 @@ def affine_scan_factored(A, b):
 
 
 SCAN = {"fn": affine_scan}
-INIT = {"beta_bias": None}   # None: PyTorch's default init of the beta layer, as in the original runs
 
 
 def set_scan(mode):
-    """'parallel' (the prefix scan, as in the original runs), 'sequential' (forms A, then
-    T matrix-vector steps) or 'factored' (T steps, Householder factors applied directly).
-    All three compute the same states up to rounding."""
+    """'parallel' (the prefix scan described in the paper), 'sequential' (forms A, then
+    T matrix-vector steps) or 'factored' (T steps, Householder factors applied directly;
+    the fastest on a CPU and the one train.py uses). All three compute the same states
+    up to rounding."""
     SCAN["fn"] = {"parallel": affine_scan, "sequential": affine_scan_sequential,
                   "factored": affine_scan_factored}[mode]
 
@@ -301,10 +305,6 @@ class RecurrentState(nn.Module):
         self.beta = nn.Linear(d, n_hh)
         self.b = nn.Linear(d, n_state)
         self.norm = RMSNorm(n_state)
-        if INIT["beta_bias"] is not None:
-            # start every factor near "keep" (beta = 2 sigmoid(bias) small), so the state
-            # passes long stretches of tokens unchanged at the start of training
-            nn.init.constant_(self.beta.bias, INIT["beta_bias"])
 
     def transition(self, x):
         B, T, _ = x.shape
@@ -346,7 +346,7 @@ class RecurrentState(nn.Module):
 
 # --------------------------------------------------------------- pointer stack
 class PointerStack(nn.Module):
-    """The stack controller of Architecture 2 (steps 2-4 and 7 of the proposal).
+    """The differentiable pointer stack of HSTT.
 
     a_t  = softmax(W_a [x_t ; s_t ; r_{t-1}] + b_a)        (push, pop, no-op)
     p_t  = t (push) | P[p_{t-1}] (pop) | p_{t-1} (no-op)     pointer to the top token
@@ -356,9 +356,9 @@ class PointerStack(nn.Module):
 
     To train it with gradient descent the pointer is kept as a distribution pi_t over
     positions (a "superposition" of pointers).  With mode="hard" the controller takes the
-    arg-max operation and pi_t is exactly one-hot, i.e. the discrete stack of the
-    proposal; mode="soft" mixes the three outcomes with their probabilities;
-    mode="st" uses the hard forward pass with straight-through (soft) gradients.
+    arg-max operation and pi_t is exactly one-hot, i.e. a discrete stack (used at
+    evaluation; see hard_inference for the fast version); mode="soft" mixes the three outcomes with their probabilities (training).
+    mode="st" (hard forward pass, straight-through gradients) exists but was not used.
     Token 0 is a BOS sentinel that sits at the bottom of the stack (P[0] = 0)."""
 
     def __init__(self, d, n_state, d_stack=32, mode="soft"):
@@ -437,31 +437,22 @@ class PointerStack(nn.Module):
 
 # ------------------------------------------------------------------ blocks
 class Block(nn.Module):
-    """kind = 'base' | 'state' | 'stack' | 'rnn' | 'deltanet' | 'deltaproduct'
-
-    'rnn' is the State-Tracking block with attention removed: the same recurrent state,
-    but [x_t ; s_t] goes through a linear map instead of attention, so the only way
-    information moves between positions is the recurrence (a linear RNN, no attention).
-    'deltanet' / 'deltaproduct' are the transformer block with attention replaced by
-    DeltaNetMixer / DeltaProductMixer."""
+    """One pre-LayerNorm layer. kind = 'base' | 'state' | 'stack' | 'deltaproduct'
+    ('deltaproduct' is the Transformer block with attention replaced by DeltaProductMixer)."""
 
     def __init__(self, d, n_heads, kind, n_state=16, n_hh=4, d_stack=32, stack_mode="soft", d_ff=None):
         super().__init__()
         self.kind = kind
         self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
         d_in = d
-        if kind in ("state", "stack", "rnn"):
+        if kind in ("state", "stack"):
             self.state = RecurrentState(d, n_state, n_hh)
             d_in += n_state
         if kind == "stack":
             self.stack = PointerStack(d, n_state, d_stack, stack_mode)
             self.lam = nn.Linear(d, n_heads)                        # lambda_t (one per head)
             d_in += d_stack
-        if kind == "rnn":
-            self.mix = nn.Linear(d_in, d)                           # replaces attention
-        elif kind == "deltanet":
-            self.mix = DeltaNetMixer(d, n_heads)                    # replaces attention
-        elif kind == "deltaproduct":
+        if kind == "deltaproduct":
             self.mix = DeltaProductMixer(d, n_heads)                # replaces attention
         else:
             self.attn = CausalAttention(d_in, d, n_heads)
@@ -470,11 +461,8 @@ class Block(nn.Module):
     def forward(self, x, stack_mode=None):
         h = self.ln1(x)
         bias = None
-        if self.kind in ("deltanet", "deltaproduct"):
+        if self.kind == "deltaproduct":
             x = x + self.mix(h)
-            return x + self.mlp(self.ln2(x))
-        if self.kind == "rnn":
-            x = x + self.mix(torch.cat([h, self.state(h)], -1))     # no token mixing but s_t
             return x + self.mlp(self.ln2(x))
         if self.kind == "base":
             z = h                                                   # z_t = x_t
@@ -510,9 +498,8 @@ class SeqModel(nn.Module):
 
 
 class LSTMModel(nn.Module):
-    """A standard 2-layer LSTM language model: embedding -> LSTM -> LayerNorm -> linear head.
-    hidden=88 gives about the same parameter count as the 2-layer State-Tracking
-    Transformer at width 64 (about 117k on the parity task)."""
+    """A standard 2-layer LSTM: embedding -> LSTM -> LayerNorm -> linear head.
+    train.py sets `hidden` so the parameter count matches the other models."""
 
     def __init__(self, vocab, n_out, d=64, hidden=88, n_layers=2, **kw):
         super().__init__()
@@ -528,7 +515,7 @@ class LSTMModel(nn.Module):
 
 class FieldEmbedding(nn.Module):
     """Embeds a token as the sum of one vector per part (kind, notebook, shuffle, key,
-    value) instead of one vector per whole token.  `fields` is the task's table of part
+    value) instead of one vector per whole token. All models use it on the notebook tasks.  `fields` is the task's table of part
     indices, -1 where a token has no such part.  The key table is shared by entries and
     stream tokens, since it is the same symbol in both."""
 
@@ -549,11 +536,11 @@ class FieldEmbedding(nn.Module):
 
 
 def build_model(kind, vocab, n_out, d=64, n_layers=2, fields=None, hidden=88, d_ff=None, **kw):
-    """kind: 'base' (Transformer), 'state' (State-Tracking Transformer), 'stack',
-    'rnn' (the same recurrence without attention), 'deltanet', 'deltaproduct' or 'lstm'.  With `fields` (a task's
-    table of token parts) the token embedding is a FieldEmbedding.  `hidden` is the LSTM's
-    hidden size and `d_ff` the feed-forward width of the other models (default 4 d); both
-    are only changed to match parameter counts (code/match_params.py)."""
+    """kind: 'state' (STT), 'stack' (HSTT), 'base' (Transformer), 'lstm', 'deltaproduct'
+    or 'hybrid' (DeltaProduct + Transformer). With `fields` (a task's table of token
+    parts) the token embedding is a FieldEmbedding. `hidden` is the LSTM's hidden size and
+    `d_ff` the feed-forward width of the other models (default 4 d); train.matched_width
+    sets d, d_ff and hidden so that all models have the same parameter count."""
     if kind == "lstm":
         model = LSTMModel(vocab, n_out, d=d, hidden=hidden, n_layers=n_layers)
     else:
@@ -564,12 +551,10 @@ def build_model(kind, vocab, n_out, d=64, n_layers=2, fields=None, hidden=88, d_
 
 
 ARCHS = {
+    "STT (State-Tracking Transformer)": "state",
+    "HSTT (Hierarchical State-Tracking Transformer)": "stack",
     "Transformer": "base",
-    "State-Tracking Transformer": "state",
-    "Hierarchical State-Tracking Transformer": "stack",
-    "DeltaProduct + Transformer": "hybrid",
-    "Recurrence only (no attention)": "rnn",
-    "DeltaNet": "deltanet",
-    "DeltaProduct": "deltaproduct",
     "LSTM": "lstm",
+    "DeltaProduct": "deltaproduct",
+    "DP + Transformer": "hybrid",
 }

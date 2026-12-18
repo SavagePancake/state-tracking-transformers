@@ -1,13 +1,7 @@
 __pycache__/
 *.pyc
-.cache/
-logs/
-jobs.txt
+.venv/
+new_results/
+quick_results/
 *.log
 .DS_Store
-# LaTeX build files
-*.aux
-*.fdb_latexmk
-*.fls
-*.out
-*.synctex.gz

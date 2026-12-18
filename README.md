@@ -1,191 +1,220 @@
-# State Tracking in Transformers with a Writable Linear State
+# Adding State Tracking to Transformers
 
-A transformer can look things up anywhere in its input, but it has no memory that it carries from one token to the next. So it struggles to *keep track* of something that changes at every step. A recurrent network (RNN) has the opposite problem: it carries a running memory, but that memory has a fixed size, so it can't *look up* many facts stored earlier.
+Code for the CPSC 7770 project. It covers two models:
 
-This project adds a small recurrent **running state** inside every transformer layer and asks whether the combination does what neither part can do alone.
+- the **State-Tracking Transformer (STT)**, which adds a recurrent state to the query, key and value projections of every attention layer;
+- the **Hierarchical State-Tracking Transformer (HSTT)**, which also adds a differentiable pointer stack.
 
-**In short**
+This branch holds only what the paper uses:
 
-- On classic state-tracking tasks (parity, permutations, brackets), the running state fixes the transformer's failures. But a plain LSTM does just as well there, so those tasks don't show that attention is needed.
-- So we built the **notebook game**, where every answer needs both tracking *and* lookup. Only our model solves it: **100%** at m = 4 and 16 keys per notebook, in all 3 seeds. The transformer gets stuck at 45%: it finds the key but loses track of which notebook is on top. **DeltaNet** and **DeltaProduct**, recurrent models with a matrix memory, do exactly the same, even though DeltaProduct tracks S3 perfectly on its own. The small RNNs can't hold the notebooks in memory.
-- At m = 32 keys, 3,000 training steps weren't enough: only 1 of 3 seeds learned the game fully (one more was partway).
+- the six models;
+- the five kinds of tasks;
+- the training and evaluation code;
+- the results behind every number;
+- one script for each figure and for Table 1.
 
-![Accuracy on the notebook game](figures/notebook_results.png)
+| | STT | HSTT | Transformer | LSTM | DeltaProduct |
+|---|---|---|---|---|---|
+| Notebook, 16 keys | **76.0** | 75.1 | 45.2 | 19.1 | 44.6 |
+| Nested Notebook, 16 keys | 74.9 | **98.6** | 63.1 | 16.3 | 59.1 |
+
+The table shows accuracy (%) beyond the training length, the mean of 3 seeds, for two rows of Table 1.
 
 ---
 
-## 1. The idea: a running state inside every layer
+## Quick start
 
-```mermaid
-flowchart TB
-    X["token xₜ"] --> EMB["embedding (no positional encoding)"]
-    subgraph LAYER["one layer (×2)"]
-        direction TB
-        LN["LayerNorm"] --> STATE["<b>running state</b><br/>sₜ = A(xₜ) sₜ₋₁ + b(xₜ)"]
-        STATE -.->|"carried to the next token"| STATE
-        LN --> CAT["concatenate [ xₜ ; sₜ ]"]
-        STATE --> CAT
-        CAT --> ATT["masked multi-head attention<br/>Q, K, V all see the state"]
-        ATT --> FF["feed-forward (+ residuals)"]
-    end
-    EMB --> LN
-    FF --> OUT["linear + softmax → prediction"]
-    style STATE fill:#dbe9f6,stroke:#1b6ca8,stroke-width:2px
-```
-
-At each token, the layer updates a small 16-number vector, the **state**, and attaches it to the token before attention. Every query, key and value can then use "where we are" as well as "what this token is".
-
-The update is a matrix built from the current token:
-
-$$s_t = A(x_t)\, s_{t-1} + b(x_t)$$
-
-$$A(x_t) = \prod_{j=1}^{4}\left(I - \beta_j\, k_j k_j^\top\right), \qquad \beta_j \in (0, 2),\quad \lVert k_j \rVert = 1$$
-
-Each factor acts on one direction $k_j$ of the state:
-
-| $\beta_j$ | What the factor does to the state along $k_j$ | Useful for |
-|---|---|---|
-| ≈ 0 | **keep** it | ignoring irrelevant tokens |
-| = 1 | **erase** it | resetting |
-| ≈ 2 | **flip** it (a reflection) | parity; swapping two items, the building block of any permutation |
-
-Four factors per token are enough to express any rearrangement of three items in one step. No factor can grow the state, so it stays stable on inputs of any length.
-
-Training stays parallel. Because the update is linear in $s$, all states can be computed at once with a prefix scan (`affine_scan` in [`code/models.py`](code/models.py)). The notebook runs used an equivalent step-by-step form, which is faster on a CPU.
-
-The full plain-language explanation, with equations and worked toy examples, is in [`docs/architecture_explainer.pdf`](docs/architecture_explainer.pdf).
-
-## 2. Why a new task: the notebook game
-
-Reviewer feedback on the first results: *"we wonder if the transformer is even necessary."* That's fair: an RNN solves parity, S3 and Dyck on its own (table in §3). So we needed a task that requires **both** abilities.
-
-**The game.** There are three notebooks, A, B and C, stacked with A on top. Each maps keys to values. The input has two parts:
-
-1. **Setup:** every entry of every notebook, one token each, in random order. For example, "notebook B, key 3 → 1".
-2. **Stream:** each token is a *shuffle* of the stack plus a *key*. The model must answer with that key's value **in whichever notebook is now on top**.
-
-A real example, generated by the code (m = 4 keys, values 0–7):
-
-| | key 0 | key 1 | key 2 | key 3 |
-|---|---|---|---|---|
-| **notebook A** | 7 | 5 | 5 | 7 |
-| **notebook B** | 4 | 6 | 6 | 1 |
-| **notebook C** | 0 | 2 | 2 | 6 |
-
-| Step | Shuffle | Key | Stack (top first) | Answer |
-|---|---|---|---|---|
-| 1 | move the bottom one to the top | 3 | C A B | C[3] = **6** |
-| 2 | move the top one to the bottom | 0 | A B C | A[0] = **7** |
-| 3 | swap the top two | 3 | B A C | B[3] = **1** |
-| 4 | swap top and bottom | 2 | C A B | C[2] = **2** |
-| 5 | swap the top two | 0 | A C B | A[0] = **7** |
-| 6 | swap the bottom two | 0 | A B C | A[0] = **7** |
-
-Each answer needs two things:
-
-- **Tracking:** which notebook is on top. That means composing every shuffle so far, the S3 permutation task. Transformers are bad at this.
-- **Lookup:** that key's value in that notebook, stored somewhere in the setup. A fixed-size RNN memory can't hold many entries.
-
-**A useful landmark: 45.3%.** A model that finds the key in all three notebooks but doesn't know which is on top does best by guessing the most common of the three values. That scores exactly 45.3%. Chance is 12.5% (1 value in 8).
-
-## 3. Results
-
-Six models of about the same size (90–123k parameters), all with 2 layers and width 64. DeltaNet is the transformer with attention replaced by the delta rule: each head keeps a 16 × 16 memory matrix and overwrites the value stored under a key (β up to 2, so it can flip like our state). DeltaProduct does two such updates per token, each with its own key and value, so it can also rotate three items in one step. Each was trained for 3,000 steps on streams of 32 shuffles, with 3 seeds, then tested on 512 new sequences at longer streams too.
-
-**Notebook game**: % of lookups answered correctly, mean of 3 seeds, at the training length → 8× longer:
-
-| m (keys per notebook) | State-Tracking Transformer (ours) | Transformer | DeltaNet | DeltaProduct | Recurrence only (no attention) | LSTM |
-|---|---|---|---|---|---|---|
-| 4 | **100 → 89** | 47 → 45 | 46 → 45 | 46 → 45 | 42 → 34 | 40 → 37 |
-| 16 | **100 → 88** | 47 → 45 | 46 → 45 | 46 → 45 | 22 → 19 | 20 → 19 |
-| 32 | **72 → 50** (seeds: 46, 100, 68) | 46 → 46 | 39 → 38 | 28 → 28 | 18 → 17 | 16 → 14 |
-
-How each model fails is as informative as its score:
-
-- **Transformer.** Every one of its errors is the right key's value from the *wrong notebook*. Its lookup is perfect; it just can't track the stack.
-- **DeltaNet and DeltaProduct.** The same pattern: their memory matrices store the notebooks perfectly at m = 4 and 16, but they don't track the stack. At m = 32 they also start to lose entries (15% and 35% of their answers come from no notebook).
-- **RNNs.** At m = 16 and 32, half or more of their answers are values from *no notebook at all*. They can't store the setup.
-- **Ours.** Its errors are all wrong-notebook errors. On long streams it slowly loses track of the stack, but its lookup never fails.
-
-**Earlier tasks**: % correct at length 128 (4× the training length):
-
-| Task | State-Tracking Transformer (ours) | Transformer | DeltaNet | DeltaProduct | Recurrence only (no attention) | LSTM |
-|---|---|---|---|---|---|---|
-| Parity | 88.5 | 62.1 | 98.0 | 99.1 | 96.2 | **100.0** |
-| S3 permutations | 98.7 | 21.9 | 44.7 | 97.5 | 99.8 | **100.0** |
-| Dyck brackets | 97.9 | 92.0 | 96.3 | 96.3 | **98.2** | 97.5 |
-
-These tasks need tracking but no lookup, so recurrence alone is enough. That's why the notebook game exists. DeltaNet's weak S3 score has a simple cause: it applies one factor $I-\beta kk^\top$ per token, which can swap two items, but rotating three items takes two. Our state uses four per token, and DeltaProduct, with two, gets S3 right. Yet DeltaProduct still fails the notebook game: being able to track and being able to store aren't enough on their own. The model has to learn to combine them, which ours does.
-
-Full write-up, with per-seed ranges, the error split, the pilot, and limitations: [**`docs/notebook_game_report.md`**](docs/notebook_game_report.md).
-
-## 4. What's in this repository
-
-```
-├── README.md                       ← you are here
-├── docs/
-│   ├── notebook_game_report.md     ← full results of the notebook-game experiment
-│   ├── notebook_game_proposal.pdf  ← the proposal for the notebook game (6 pages)
-│   ├── architecture_explainer.pdf  ← how the model works, with toy examples (12 pages)
-│   ├── prior_work_review.md        ← related work: DeltaNet/DeltaProduct, hybrids, stacks…
-│   ├── presentation/               ← the slide and the 5-minute script
-│   └── *_src/                      ← LaTeX sources of the two PDFs
-├── code/
-│   ├── README.md                   ← code guide: every file and function explained
-│   ├── models.py                   ← Transformer, ours, (stack), DeltaNet, DeltaProduct, RNNs
-│   ├── tasks.py                    ← parity, S3, Dyck, and the notebook game
-│   ├── exp.py                      ← train + test one run (all tasks, all six models)
-│   ├── train.py, plot.py, run_all.sh   ← the original 27 runs and their figures
-│   ├── make_jobs.py, run_jobs.py, grid.slurm   ← run the 90-run grid locally or on Slurm
-│   ├── summarize.py, plot_notebook.py          ← tables and figure from the run files
-│   └── toy_examples.py             ← reproduces the explainer's worked examples
-├── results/
-│   ├── *.json                      ← original runs: 3 tasks × 3 models × 3 seeds
-│   ├── rnn_baselines/              ← the four recurrent baselines on parity / S3 / Dyck
-│   ├── notebook_game/              ← the notebook grid: 6 models × m ∈ {4,16,32} × 3 seeds
-│   ├── notebook_pilot/             ← pilot, diagnostics and the 10,000-step run
-│   ├── notebook_summary.csv        ← per model, m, length: accuracy and error split
-│   └── earlier_tasks_summary.csv   ← parity / S3 / Dyck for all six models
-└── figures/                        ← all plots
-```
-
-Every result file is one JSON per run. It holds the settings, the training curve, the test accuracy at each length, and, for the notebook game, accuracy at every stream position and the error split.
-
-## Final report: six-computer experiment runner
-
-The parameter-matched final suite adds HSTT, alternating DeltaProduct + Transformer,
-Nested Return, and Nested Notebook, and reuses the uploaded matched baseline
-results. See [the six-machine setup, priority queues, live results and resume
-instructions](code/FINAL_EXPERIMENTS.md).
-
-## 5. Run it yourself
-
-Everything runs on a CPU. Run commands from the top folder.
+You need Python 3.9 or newer. Everything runs on a CPU. Run all commands from this folder (the one that holds this README).
 
 ```sh
-pip install torch numpy pandas matplotlib
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
 
-python code/toy_examples.py           # the explainer's worked examples, in seconds
-
-# one notebook-game run (our model, m = 16), about 10 minutes on one core
-python code/exp.py --task notebook --m 16 --embed fields --arch state --seed 0 --out results/notebook_game
-
-# the whole 90-run grid
-python code/make_jobs.py                              # writes jobs.txt
-python code/run_jobs.py jobs.txt --workers 4          # on one machine, or:
-mkdir -p logs && sbatch --array=1-90 code/grid.slurm  # as a Slurm array (one CPU per run)
-
-python code/summarize.py              # rebuild the two CSV tables
-python code/plot_notebook.py          # rebuild figures/notebook_results.png
+python code/tests.py               # checks the tasks, models and training (a few seconds)
+python figures/make_all.py         # rebuilds every figure and Table 1 from results/ (seconds)
 ```
 
-`--arch` takes `state` (ours), `base` (transformer), `deltanet`, `deltaproduct`, `rnn` (recurrence only) or `lstm`.
+`make_all.py` writes these files to `figures/output/`:
 
-## 6. Limitations and next steps
+- `figure1_architecture.png`
+- `figure2_timing.png`
+- `accuracy_by_position.png`
+- `figure3_scaling.png`
+- `table1.md`
+- `all_results.md`
 
-- **m = 32 needs longer training.** With 3,000 steps, only 1 of 3 seeds fully escaped the 45% plateau, and a second got partway. A 10,000-step run escaped it too (100% at the training length), but that's one seed, and the other models weren't given the same budget.
-- **Field embeddings.** Each token is embedded as the sum of its parts (notebook + key + value, or shuffle + key). With one vector per whole token, every model learned far more slowly in the pilot. All six models use field embeddings, so the comparison is fair.
-- **Long streams.** At 8× the training length, our model drops to about 88%.
-- **DeltaNet and DeltaProduct in one form each.** DeltaProduct used 2 update steps per token and the same 3,000 training steps. More steps per token, or longer training, might let it combine tracking and lookup.
-- **Not yet compared:** a layer-wise hybrid (attention layers alternating with DeltaProduct-style layers), which is the most direct competitor. Also next: the **pointer stack** extension in `code/models.py` (`kind="stack"`), aimed at nested structure.
-- Small models (≈100–120k parameters) and small tasks. Everything here is a proof of concept, not a scaling result.
+Rerunning a whole set of experiments, or a single one, is covered [below](#running-experiments).
+
+## What's here
+
+```
+├── README.md
+├── requirements.txt
+├── code/
+│   ├── models.py        the six models: STT, HSTT, Transformer, LSTM, DeltaProduct, DP + Transformer
+│   ├── tasks.py         Parity, S3, Dyck-3, Notebook, Nested Notebook, Nested Return
+│   ├── train.py         trains and tests one run (parameter matching, training loop, evaluation)
+│   ├── experiments.py   every run in the paper, by name, and the summary table runs.csv
+│   ├── run.py           ← run experiments from the command line
+│   └── tests.py         quick checks
+├── figures/
+│   ├── make_all.py                  ← rebuild everything below
+│   ├── figure1_architecture.py      Figure 1
+│   ├── figure2_timing.py            Figure 2
+│   ├── accuracy_by_position.py      the accuracy-by-position figure (page 8)
+│   ├── figure3_scaling.py           Figure 3
+│   ├── table1.py                    Table 1 and every other accuracy in the text
+│   ├── benchmark_timing.py          measures the times shown in Figure 2
+│   └── output/                      the generated figures and tables
+└── results/                         the paper's results
+    ├── runs.csv                     one row per run: 270 runs (plus HSTT's hard-stack rows)
+    ├── timing.json                  the timing measurements behind Figure 2
+    └── runs/                        full result files for the runs in the accuracy-by-position figure
+```
+
+## From the paper to the code
+
+### Models (`code/models.py`)
+
+| In the paper | `--arch` | Code |
+|---|---|---|
+| STT: recurrent state $s_t = A_t s_{t-1} + b_t$, $A_t = \prod_{j=1}^{4}(I-\beta_{t,j}k_{t,j}k_{t,j}^\top)$ | `state` | `RecurrentState` (`transition` builds $A_t$; `factored` applies the factors directly) |
+| Parallel prefix scan, $(A_2,b_2)\circ(A_1,b_1)=(A_2A_1,\,A_2b_1+b_2)$ | | `affine_scan` |
+| State-conditioned attention, $z_t=[h_t;\bar s_t]$ | | `Block.forward`, `CausalAttention` |
+| HSTT: pointer stack (push / pop / no-op, pointer distribution $\pi_t$, read $r_t$, membership $m_t$) | `stack` | `PointerStack.forward` (soft, for training); `PointerStack.hard_inference` (hard, discrete stack) |
+| Stack-conditioned attention, $z_t=[h_t;\bar s_t;r_t]$ plus the bias $\lambda_t^{(a)} m_{t,i}$ | | `Block.forward` (the `bias` argument of `CausalAttention`) |
+| Transformer | `base` | `Block` with `kind="base"` |
+| LSTM | `lstm` | `LSTMModel` |
+| DeltaProduct | `deltaproduct` | `DeltaProductMixer` in place of attention |
+| DP + Transformer (Figure 3) | `hybrid` | alternating DeltaProduct and attention layers |
+
+Settings shared by all models:
+
+- **Size and positions:** two layers, no positional encodings.
+- **Parameter matching:** every model is matched to the same parameter count, about 120k–124k, within 1% (`train.matched_width`). For this reason the paper's default STT width, d = 64 with a 16-dimensional state, gets a slightly wider feed-forward layer.
+- **Notebook tasks:** each token is embedded as the sum of its parts (`FieldEmbedding`), for every model.
+
+### Tasks (`code/tasks.py`)
+
+| Task | Class | Setting names (for `run.py --setting`) |
+|---|---|---|
+| Parity | `Parity` | `parity` |
+| S3 permutations | `Sym(3)` | `s3` |
+| Dyck-3 | `Dyck` | `dyck` |
+| Notebook, 3 notebooks, 4 / 16 / 32 keys | `Notebook` | `notebook_m4`, `notebook_m16`, `notebook_m32` |
+| Notebook, 5 / 8 notebooks | `ScalableNotebook` | `notebook_n5_m16`, `notebook_n8_m16` |
+| Nested Notebook | `NestedTask(notebook=True)` | `nested_notebook_n3_m16`, `nested_notebook_n5_m16`, `nested_notebook_n3_m4`, `nested_notebook_n3_m32` |
+| Nested Return | `NestedTask(notebook=False)` | `nested_return` |
+| Model-size study (Figure 3) | `Notebook` with 250k / 500k-parameter models | `notebook_m16_250k`, `notebook_m16_500k` |
+
+Training and testing are the same for every model:
+
+- **Training:** 3,000 AdamW steps, each on 64 fresh sequences of 32 operations.
+- **Testing:** 512 new sequences at 32, 64, 128 and 256 operations (up to 128 for Parity, S3 and Dyck-3).
+- **Depth test:** Dyck-3 and the nested tasks are also tested on sequences that reach an exact nesting depth from 1 to 64.
+- **Seeds:** every setting runs with seeds 0, 1 and 2.
+
+### Figures and tables
+
+| Paper | Script | Data it reads | Runs behind it (`run.py --suite`) |
+|---|---|---|---|
+| Figure 1 (architecture) | `figure1_architecture.py` | none | none |
+| Figure 2 (training and inference time) | `figure2_timing.py` | `results/timing.json` | `figures/benchmark_timing.py` |
+| Accuracy by position (page 8, between Figures 2 and 3) | `accuracy_by_position.py` | `results/runs/*.json` | `position` |
+| Figure 3 (accuracy vs. model size) | `figure3_scaling.py` | `results/runs.csv` | `scaling` |
+| Table 1 | `table1.py` → `table1.md` | `results/runs.csv` | `table1` |
+| Other numbers in the Results and Discussion | `table1.py` → `all_results.md` | `results/runs.csv`, `results/runs/*.json` | `text`, `all` |
+
+The numbers from the Results and Discussion that `all_results.md` reproduces:
+
+- Notebook with 4 and 32 keys;
+- Nested Return;
+- HSTT with the hard stack (100% on Nested Notebook);
+- the 500k-parameter STT (99.2%);
+- the depth-64 test (99.84%);
+- HSTT's stack-action accuracy.
+
+Accuracy *beyond the training length* means accuracy at positions 33–256 of the 256-operation test (33–128 for Parity, S3 and Dyck-3). It is the `acc_beyond` column of `runs.csv`.
+
+## Running experiments
+
+`code/run.py` trains runs on your computer, one CPU core each. It writes each result to `new_results/runs/<id>.json` and a summary to `new_results/runs.csv`, then prints a table of the mean accuracies. The paper's own results in `results/` are never touched.
+
+```sh
+# list the suites and settings
+python code/run.py --list
+
+# one run: HSTT on Nested Notebook (16 keys), seed 0
+python code/run.py --setting nested_notebook_n3_m16 --arch stack --seed 0
+
+# a 2-minute check that a setting works end to end (shortened runs go to quick_results/)
+python code/run.py --setting nested_notebook_n3_m16 --arch state stack --seed 0 --steps 100 --n-eval 64
+
+# every run behind Table 1 (105 runs), 4 at a time
+python code/run.py --suite table1 --workers 4
+
+# then draw the figures and tables from your own results
+python figures/make_all.py --results new_results      # -> new_results/figures/
+```
+
+| Suite | Runs | What for |
+|---|---|---|
+| `table1` | 105 | Table 1 (7 settings × 5 models × 3 seeds) |
+| `position` | 30 | the accuracy-by-position figure |
+| `scaling` | 54 | Figure 3 (includes the 250k and 500k models) |
+| `text` | 72 | Notebook with 4 / 16 / 32 keys and Nested Return |
+| `all` | 270 | everything above, plus the 8-notebook and the 4- and 32-key Nested Notebook settings |
+
+**Choosing runs.** `--arch` and `--seed` narrow a suite down, for example `--suite table1 --arch state stack --seed 0`.
+
+**How long it takes.** A full run takes about 3–40 minutes on one core, testing included:
+
+- The LSTM and the Transformer are the fastest, at a few minutes each.
+- HSTT and DeltaProduct are the slowest. For example, HSTT on Nested Notebook takes about 15 minutes and on 5 notebooks about 40.
+
+All 270 runs come to about 60 CPU-hours, so `--suite all --workers 8` finishes overnight.
+
+**Resuming.** A run saves a checkpoint every 250 steps in `new_results/work/<id>/`. If you stop the command and start it again, finished runs are skipped and unfinished ones resume.
+
+**Other options:**
+
+- `--device auto` uses a GPU or Apple MPS if PyTorch has one; the models are small, so a CPU is fine.
+- `--microbatch 16` lowers HSTT's memory use without changing its updates.
+
+To time the models for Figure 2 on your own computer, run the two commands below. The times will differ from the paper's, which were measured on a MacBook.
+
+```sh
+python figures/benchmark_timing.py                    # writes new_results/timing.json
+python figures/figure2_timing.py --results new_results
+```
+
+## Notes on the results
+
+**What `results/runs.csv` holds.** It has one row per run, with these columns:
+
+- setting, model and seed;
+- parameter count;
+- accuracy at the training length (`acc_train_len`) and beyond it (`acc_beyond`);
+- training time;
+- `mode`, which is `hard` on the extra row for HSTT tested with the discrete stack.
+
+**Where the runs came from.** The `source` column says which runner produced each row:
+
+- **`matched baseline`:** STT, Transformer, LSTM and DeltaProduct on Parity, S3, Dyck-3 and Notebook with 4, 16 and 32 keys. These were trained first, with an earlier version of the same training script.
+- **`final suite`:** all other runs.
+
+**Equivalence check.** `train.py` reproduces the earlier script's runs, with the same widths, initialization, training batches and optimizer. A rerun therefore gives the same trained models up to floating-point differences between computers. Only the test sequences at long lengths can differ, because they are drawn in batches of a different size.
+
+**What else is stored.**
+
+- Full per-run result files are included only for the two settings in the accuracy-by-position figure. These files hold accuracy at every position, the error breakdown, the depth test and the stack actions.
+- Model weights were not kept.
+
+**One missing set of runs.** HSTT on Notebook with 8 notebooks did not finish, so that setting has no HSTT row. That setting is not reported in the paper.
+
+**Randomness.**
+
+- Every test set is drawn from a fixed seed, so all models are scored on the same test sequences.
+- Training batches are drawn fresh at every step from the run's seed.
+- Results vary noticeably between seeds on some settings, for example STT on Notebook with 16 keys (62.6–90.3%). `all_results.md` lists those per seed.
