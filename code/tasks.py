@@ -179,11 +179,12 @@ class Arith(Task):
     length must be odd.  A new operand is a bracket with probability p_open (if the length
     left allows it) and a closing bracket follows an operand with probability p_close."""
 
-    def __init__(self, p=5, p_open=0.3, p_close=0.4):
+    def __init__(self, p=5, p_open=0.3, p_close=0.4, ops="+-*"):
         self.p, self.p_open, self.p_close = p, p_open, p_close
-        self.name = f"arith_p{p}"
+        self.name = f"arith_p{p}" if ops == "+-*" else f"arith_pm_p{p}"   # pm: + and - only
         self.PLUS, self.MINUS, self.TIMES, self.OPEN, self.CLOSE = range(p, p + 5)
         self.vocab, self.bos, self.n_out = p + 6, p + 5, p
+        self.ops = [{"+": self.PLUS, "-": self.MINUS, "*": self.TIMES}[c] for c in ops]
 
     @staticmethod
     def _feasible(need_operand, depth, left):
@@ -215,7 +216,7 @@ class Arith(Task):
                     if can_close and (not can_op or rng.random() < self.p_close):
                         tok = self.CLOSE
                     else:
-                        tok = int(rng.choice([self.PLUS, self.MINUS, self.TIMES]))
+                        tok = int(rng.choice(self.ops))
                 x[b, t] = tok
                 top = stack[-1]
                 if tok == self.OPEN:
@@ -248,7 +249,8 @@ class Arith(Task):
 
 
 TASKS = {"parity": Parity, "s3": lambda: Sym(3), "s5": lambda: Sym(5), "dyck": Dyck,
-         "notebook": Notebook, "arith": Arith}
+         "notebook": Notebook, "arith": Arith,
+         "arith_pm": lambda: Arith(ops="+-")}
 
 
 def make_task(name, **kw):

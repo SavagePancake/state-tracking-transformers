@@ -105,10 +105,10 @@ def main():
     INIT["beta_bias"] = a.beta_bias
 
     notebook = a.task == "notebook"
-    if a.task == "arith" and a.train_len % 2 == 0:
+    if a.task.startswith("arith") and a.train_len % 2 == 0:
         a.train_len -= 1                 # expressions have an odd number of tokens
     eval_lens = a.eval_lens or ("32,64,128,256" if notebook else
-                                "31,63,127,255" if a.task == "arith" else "32,64,128")
+                                "31,63,127,255" if a.task.startswith("arith") else "32,64,128")
     torch.set_num_threads(a.threads)
     torch.manual_seed(a.seed)
     rng = np.random.default_rng(a.seed)

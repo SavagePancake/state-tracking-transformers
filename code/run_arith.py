@@ -37,22 +37,25 @@ def matched(arch, task, target):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--task", default="arith", choices=["arith", "arith_pm"],
+                    help="arith: + - * with precedence; arith_pm: + and - only")
     ap.add_argument("--archs", default="state,base,rnn,lstm")
     ap.add_argument("--seeds", default="0,1,2")
     ap.add_argument("--workers", type=int, default=4)
-    ap.add_argument("--out", default=os.path.join(ROOT, "results", "arith"))
+    ap.add_argument("--out", default=None, help="default results/<task>")
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
-    task = make_task("arith")
+    a.out = a.out or os.path.join(ROOT, "results", a.task)
+    task = make_task(a.task)
     target = count("deltaproduct", task)
     jobs = []
     for arch in a.archs.split(","):
         kw, n = matched(arch, task, target)
         print(f"{arch:6s} {kw} params {n} (target {target})", flush=True)
         for s in a.seeds.split(","):
-            if os.path.exists(os.path.join(a.out, f"arith_p5_{arch}_s{s}.json")):
+            if os.path.exists(os.path.join(a.out, f"{task.name}_{arch}_s{s}.json")):
                 continue
-            cmd = [sys.executable, os.path.join(ROOT, "code", "exp.py"), "--task", "arith",
+            cmd = [sys.executable, os.path.join(ROOT, "code", "exp.py"), "--task", a.task,
                    "--arch", arch, "--seed", s, "--train_len", "31", "--out", a.out]
             for k, v in kw.items():
                 cmd += [f"--{k}", str(v)]
