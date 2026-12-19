@@ -29,9 +29,11 @@ def evaluate(model, task, length, n_seq, seed, bs=128, notebook=False):
     pos_correct = np.zeros(length)
     pos_total = np.zeros(length)
     split = {"distinct": 0, "distinct_correct": 0, "tracking_err": 0, "lookup_err": 0}
+    arith = task.name.startswith("arith")
+    depth_correct, depth_total = np.zeros(65), np.zeros(65)   # by bracket depth at the label
     with torch.no_grad():
         for _ in range(math.ceil(n_seq / bs)):
-            if notebook:
+            if notebook or arith:
                 tok, lab, info = make_batch(task, bs, length, rng, full=True)
             else:
                 tok, lab = make_batch(task, bs, length, rng)
@@ -45,6 +47,10 @@ def evaluate(model, task, length, n_seq, seed, bs=128, notebook=False):
             p, h = pred[:, -length:].numpy(), hit[:, -length:].numpy()   # the scored stream part
             pos_correct += h.sum(0)
             pos_total += bs
+            if arith:
+                dep, m_ = info["depth"], mask.numpy()
+                np.add.at(depth_correct, dep[m_], h[m_])
+                np.add.at(depth_total, dep[m_], 1)
             if notebook:
                 cand, top = info["cand"], info["top"]
                 distinct = (cand[..., 0] != cand[..., 1]) & (cand[..., 0] != cand[..., 2]) & \
@@ -61,6 +67,10 @@ def evaluate(model, task, length, n_seq, seed, bs=128, notebook=False):
            "pos_acc": (pos_correct / pos_total).round(4).tolist()}
     if notebook:
         out["split"] = split
+    if arith:
+        n = int(np.nonzero(depth_total)[0].max()) + 1
+        out["depth_acc"] = (depth_correct[:n] / np.maximum(depth_total[:n], 1)).round(4).tolist()
+        out["depth_n"] = depth_total[:n].astype(int).tolist()
     return out
 
 
@@ -81,6 +91,8 @@ def main():
     ap.add_argument("--layers", type=int, default=2)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--out", default="results")
+    ap.add_argument("--d_ff", type=int, default=None, help="feed-forward width (to match parameter counts)")
+    ap.add_argument("--hidden", type=int, default=88, help="LSTM hidden size (to match parameter counts)")
     ap.add_argument("--ckpt", default=None, help="folder to save the trained weights in")
     ap.add_argument("--scan", default="factored", choices=["parallel", "sequential", "factored"],
                     help="how the recurrence is computed; all give the same states up to rounding")
@@ -93,13 +105,17 @@ def main():
     INIT["beta_bias"] = a.beta_bias
 
     notebook = a.task == "notebook"
-    eval_lens = a.eval_lens or ("32,64,128,256" if notebook else "32,64,128")
+    if a.task == "arith" and a.train_len % 2 == 0:
+        a.train_len -= 1                 # expressions have an odd number of tokens
+    eval_lens = a.eval_lens or ("32,64,128,256" if notebook else
+                                "31,63,127,255" if a.task == "arith" else "32,64,128")
     torch.set_num_threads(a.threads)
     torch.manual_seed(a.seed)
     rng = np.random.default_rng(a.seed)
     task = make_task(a.task, m=a.m, V=a.V) if notebook else make_task(a.task)
     fields = task.fields() if (notebook and a.embed == "fields") else None
-    model = build_model(a.arch, task.vocab, task.n_out, d=a.d, n_layers=a.layers, fields=fields)
+    model = build_model(a.arch, task.vocab, task.n_out, d=a.d, n_layers=a.layers, fields=fields,
+                        d_ff=a.d_ff, hidden=a.hidden)
     n_params = sum(p.numel() for p in model.parameters())
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=0.01)
     warm = 200

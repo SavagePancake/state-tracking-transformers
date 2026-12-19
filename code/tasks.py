@@ -162,8 +162,93 @@ class Notebook(Task):
         return f
 
 
+class Arith(Task):
+    """Nested modular arithmetic: an infix expression over digits 0..p-1 with + - * (mod p),
+    * binding tighter than + and -, and round brackets nested to any depth, e.g.
+    "3 * ( 4 + ( 2 - 1 ) * 3 ) + 2" (mod 5).
+
+      tokens : digits 0..p-1, then + - * ( ), then BOS
+      labels : at every token that ends an operand (a digit or a closing bracket), the value
+               of the innermost still-open bracket's expression so far, as if it were closed
+               there (top level when no bracket is open); other tokens are IGNORE.
+               So the last label is the value of the whole expression.
+
+    Getting a label right needs a stack: each open bracket keeps its own pending sum, term
+    and operator, restored when the bracket closes (like Dyck-3, but with values to carry).
+    Expressions are random but always well formed and exactly `length` tokens long, so the
+    length must be odd.  A new operand is a bracket with probability p_open (if the length
+    left allows it) and a closing bracket follows an operand with probability p_close."""
+
+    def __init__(self, p=5, p_open=0.3, p_close=0.4):
+        self.p, self.p_open, self.p_close = p, p_open, p_close
+        self.name = f"arith_p{p}"
+        self.PLUS, self.MINUS, self.TIMES, self.OPEN, self.CLOSE = range(p, p + 5)
+        self.vocab, self.bos, self.n_out = p + 6, p + 5, p
+
+    @staticmethod
+    def _feasible(need_operand, depth, left):
+        # every expression has an odd number of tokens; finishing needs `depth` closings
+        need = depth + (1 if need_operand else 0)
+        return left >= need and (left - need) % 2 == 0
+
+    def sample_full(self, batch, length, rng):
+        if length % 2 == 0:
+            raise ValueError("arith expressions have an odd number of tokens")
+        p = self.p
+        x = np.empty((batch, length), np.int64)
+        y = np.full((batch, length), IGNORE, np.int64)
+        depth_at = np.zeros((batch, length), np.int64)
+        for b in range(batch):
+            stack = [[0, None, 1, False]]           # per bracket: sum, term, sign, pending *
+            need, depth = True, 0
+            for t in range(length):
+                left = length - t - 1
+                if need:
+                    if depth + 1 <= 64 and self._feasible(True, depth + 1, left) and \
+                            rng.random() < self.p_open:
+                        tok = self.OPEN
+                    else:
+                        tok = int(rng.integers(p))
+                else:
+                    can_close = depth > 0 and self._feasible(False, depth - 1, left)
+                    can_op = self._feasible(True, depth, left - 0)
+                    if can_close and (not can_op or rng.random() < self.p_close):
+                        tok = self.CLOSE
+                    else:
+                        tok = int(rng.choice([self.PLUS, self.MINUS, self.TIMES]))
+                x[b, t] = tok
+                top = stack[-1]
+                if tok == self.OPEN:
+                    stack.append([0, None, 1, False]); depth += 1
+                    need = True
+                elif tok in (self.PLUS, self.MINUS):
+                    top[0] = (top[0] + top[2] * top[1]) % p
+                    top[1], top[2], top[3] = None, (1 if tok == self.PLUS else -1), False
+                    need = True
+                elif tok == self.TIMES:
+                    top[3] = True; need = True
+                else:                                    # a digit or a closing bracket
+                    if tok == self.CLOSE:
+                        inner = stack.pop(); depth -= 1
+                        v = (inner[0] + inner[2] * inner[1]) % p
+                        top = stack[-1]
+                    else:
+                        v = tok
+                    top[1] = (top[1] * v) % p if top[3] else v
+                    top[3] = False
+                    y[b, t] = (top[0] + top[2] * top[1]) % p
+                    need = False
+                depth_at[b, t] = depth
+            assert depth == 0 and not need
+        return x, y, {"depth": depth_at}
+
+    def sample(self, batch, length, rng):
+        x, y, _ = self.sample_full(batch, length, rng)
+        return x, y
+
+
 TASKS = {"parity": Parity, "s3": lambda: Sym(3), "s5": lambda: Sym(5), "dyck": Dyck,
-         "notebook": Notebook}
+         "notebook": Notebook, "arith": Arith}
 
 
 def make_task(name, **kw):
