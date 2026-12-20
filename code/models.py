@@ -380,6 +380,12 @@ class PointerStack(nn.Module):
         m = eye[0].expand(B, T)                                     # on-stack membership
         r = U[:, 0]
         prev_ptrs = [eye[0].expand(B, T)]                           # P[0] = 0 (sentinel)
+        if not torch.is_grad_enabled():
+            # Inference: same arithmetic, but P lives in one preallocated buffer instead
+            # of being re-stacked at every step (that copy made long inputs cubic in memory
+            # traffic).  In-place writes are only safe without autograd.
+            Pbuf = x.new_zeros(B, T, T)
+            Pbuf[:, 0, 0] = 1
         pis, ms, rs, acts = [pi], [m], [r], [torch.zeros(B, 3, device=x.device)]
         for t in range(1, T):
             logits = self.ctrl(torch.cat([x[:, t], s[:, t], r], -1))
@@ -389,10 +395,14 @@ class PointerStack(nn.Module):
             else:
                 a_hard = F.one_hot(logits.argmax(-1), 3).to(x.dtype)
                 a = a_hard if mode == "hard" else a_hard + a_soft - a_soft.detach()
-            P = torch.stack(prev_ptrs, 1)                           # (B, t, T): P[j] for j < t
+            if torch.is_grad_enabled():
+                P = torch.stack(prev_ptrs, 1)                       # (B, t, T): P[j] for j < t
+                prev_ptrs.append(pi)                                # P[t] = p_{t-1}
+            else:
+                P = Pbuf[:, :t]
+                Pbuf[:, t] = pi
             pop = torch.einsum("bj,bjk->bk", pi[:, :t], P)          # pi_{t-1} followed through P
             push = eye[t].expand(B, T)
-            prev_ptrs.append(pi)                                    # P[t] = p_{t-1}
             new_pi = a[:, :1] * push + a[:, 1:2] * pop + a[:, 2:3] * pi
             new_m = a[:, :1] * (m + push) + a[:, 1:2] * (m - pi) + a[:, 2:3] * m
             new_m = torch.cat([torch.ones_like(new_m[:, :1]), new_m[:, 1:].clamp(0, 1)], 1)
